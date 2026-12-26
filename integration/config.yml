@@ -24,5 +24,8 @@ cameras:
       height: 360
     record:
       enabled: true
+      # keep every segment; by default only motion and review segments are kept
+      continuous:
+        days: 1
     snapshots:
       enabled: true
