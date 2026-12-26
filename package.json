@@ -1,0 +1,60 @@
+{
+  "name": "frigate-client",
+  "version": "0.1.0",
+  "description": "Unofficial client for the Frigate NVR HTTP API, with typed decoders for its MQTT and websocket messages. Zero dependencies.",
+  "keywords": [
+    "frigate",
+    "frigate-nvr",
+    "nvr",
+    "cctv",
+    "mqtt",
+    "home-automation",
+    "self-hosted",
+    "api-client",
+    "typescript"
+  ],
+  "license": "Apache-2.0",
+  "author": "happyx94",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/happyx94/frigate-client-js.git"
+  },
+  "homepage": "https://github.com/happyx94/frigate-client-js#readme",
+  "bugs": {
+    "url": "https://github.com/happyx94/frigate-client-js/issues"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json && tsc -p test/types/tsconfig.nodom.json",
+    "prepack": "node scripts/build.mjs",
+    "test:integration": "node --test integration/frigate.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "~5.7.0"
+  }
+}

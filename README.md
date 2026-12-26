@@ -1,0 +1,133 @@
+# frigate-client
+
+[![npm](https://img.shields.io/npm/v/frigate-client)](https://www.npmjs.com/package/frigate-client)
+[![CI](https://github.com/happyx94/frigate-client-js/actions/workflows/ci.yml/badge.svg)](https://github.com/happyx94/frigate-client-js/actions/workflows/ci.yml)
+
+Unofficial TypeScript client for the [Frigate NVR](https://frigate.video) HTTP API, plus typed decoders for the
+JSON it publishes over MQTT and its websocket.
+
+Maintained by [@happyx94](https://github.com/happyx94). Not affiliated with or endorsed by Frigate, Inc. or the
+Frigate project. There is also a Go version: [frigate-client-go](https://github.com/happyx94/frigate-client-go).
+
+- No dependencies. Uses `fetch`, so it runs on Node 18+, Deno, Bun and in browsers.
+- ESM and CommonJS builds with type definitions.
+- Types are written against what Frigate actually sends, not its OpenAPI spec, which leaves out many endpoints and
+  says `date-time` where the server sends float Unix seconds.
+- Tested in CI against a real Frigate container.
+
+## Install
+
+```sh
+npm install frigate-client
+```
+
+Written against Frigate 0.18. Older servers work for the parts of the API they have.
+
+## Usage
+
+```ts
+import { FrigateClient, toDate } from 'frigate-client';
+
+const frigate = new FrigateClient('http://frigate.local:5000');
+
+const events = await frigate.events({
+  cameras: ['front_door'],
+  labels: ['person'],
+  after: new Date(Date.now() - 3600_000),
+  hasSnapshot: true,
+});
+
+for (const e of events) {
+  console.log(e.label, toDate(e.start_time), e.sub_label);
+  const jpg = await frigate.eventSnapshot(e.id, { boundingBox: true, height: 480 });
+  // jpg is a Uint8Array
+}
+```
+
+Also covered:
+
+- review items: `reviews`, `review`, `reviewForEvent`, `markReviewed`, `markUnreviewed`
+- events: `event`, `setSubLabel`, `setDescription`, `retainEvent`, `deleteEvent`, manual `createEvent` and `endEvent`
+- media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip`, `latestFrame`, and URL helpers for links in
+  notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
+- `recordings`, `stats`, `config`, `cameraNames`, `version`
+
+For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
+request to any API path. Every method takes an optional `{ signal }` last, for timeouts:
+
+```ts
+await frigate.stats({ signal: AbortSignal.timeout(5000) });
+```
+
+## Auth
+
+Port 5000 has no auth. On the authenticated port (8971 by default) pass a user and password. The client logs in on
+the first 401, keeps the token, and logs in again when it expires. Concurrent requests share one login, since
+Frigate rate limits `/login`.
+
+```ts
+const frigate = new FrigateClient('https://frigate.example.com:8971', {
+  user: 'viewer',
+  password: process.env.FRIGATE_PASSWORD,
+});
+```
+
+Or pass a JWT you already have as `token`. `frigate.token` holds the current one so you can store it.
+
+If you changed `auth.cookie_name` in your Frigate config, set `cookieName` to match.
+
+In a browser page served from Frigate's own origin, set `credentials: 'include'`. Browsers don't let scripts read
+the login cookie, so the browser keeps the session instead of the client.
+
+## MQTT and websocket
+
+`decodeMQTT` turns a Frigate MQTT message into a typed value. It works with any MQTT client, for example
+[mqtt](https://www.npmjs.com/package/mqtt):
+
+```ts
+import mqtt from 'mqtt';
+import { decodeMQTT, becameAlert, zonesEntered, UnhandledTopicError } from 'frigate-client';
+
+const client = mqtt.connect('mqtt://broker.local');
+client.subscribe('frigate/#');
+client.on('message', (topic, payload) => {
+  let msg;
+  try {
+    msg = decodeMQTT('frigate', topic, payload);
+  } catch (err) {
+    if (err instanceof UnhandledTopicError) return; // counts, ON/OFF states and so on
+    throw err;
+  }
+  switch (msg.topic) {
+    case 'reviews':
+      if (becameAlert(msg.message)) notify(msg.message.after.camera, msg.message.after.data.objects);
+      break;
+    case 'events':
+      for (const zone of zonesEntered(msg.message)) console.log(`${msg.message.after.label} entered ${zone}`);
+      break;
+    case 'tracked_object_update':
+      // face, lpr, classification and GenAI description results
+      break;
+  }
+});
+```
+
+Handled topics: `events`, `reviews`, `tracked_object_update`, `triggers` and `available`. For Frigate's websocket
+at `/ws`, pass each frame to `decodeWS`.
+
+## Notes
+
+- Frigate sends times as float Unix seconds and so does this library (`start_time: 1734567889.9`). Use `toDate`
+  to get a Date. Times that arrive as strings are turned into numbers.
+- In MQTT and websocket messages, `sub_label` and `recognized_license_plate` can be a string, a `[name, score]`
+  pair or null. They are normalized to `{ name, score } | null`. REST events send plain strings, with the scores
+  in `data.sub_label_score` and `data.recognized_license_plate_score`.
+- Event boxes from the REST API are relative (0 to 1) `[x, y, w, h]`. Boxes in MQTT messages are pixels
+  `[x1, y1, x2, y2]`. That is how Frigate sends them.
+- Field names stay snake_case as on the wire, so the types also fit responses you fetch with `getJSON`.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
+
+Frigate is a trademark of Frigate, Inc. The name is used here only to say what this library works with.

@@ -1,0 +1,340 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { FrigateClient, FrigateError, isNotFound, durationMs, inProgress } from 'frigate-client';
+
+const fixture = (n) => readFileSync(new URL(`./fixtures/${n}`, import.meta.url), 'utf8');
+
+// A tiny fake server: routes "METHOD /path" to a handler, records every request.
+function fake(routes) {
+  const calls = [];
+  const fetch = async (url, init) => {
+    const u = new URL(url);
+    calls.push({ url, path: u.pathname, query: Object.fromEntries(u.searchParams), init });
+    const h = routes[`${init.method} ${u.pathname}`];
+    if (!h) return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+    const r = await h(u, init, calls.length);
+    if (r instanceof Response) return r;
+    return new Response(typeof r === 'string' ? r : JSON.stringify(r), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  return { fetch, calls };
+}
+
+test('base URL gets /api appended once', () => {
+  const f = async () => new Response('');
+  assert.equal(new FrigateClient('http://frigate:5000', { fetch: f }).baseURL, 'http://frigate:5000/api');
+  assert.equal(new FrigateClient('http://frigate:5000/api/', { fetch: f }).baseURL, 'http://frigate:5000/api');
+  assert.equal(new FrigateClient(' https://x.example/sub/ ', { fetch: f }).baseURL, 'https://x.example/sub/api');
+  assert.throws(() => new FrigateClient('frigate:5000', { fetch: f }), TypeError);
+  assert.throws(() => new FrigateClient('ftp://frigate', { fetch: f }), TypeError);
+  assert.throws(() => new FrigateClient('http://', { fetch: f }), TypeError);
+});
+
+test('events builds the query and decodes the list', async () => {
+  const { fetch, calls } = fake({ 'GET /api/events': () => fixture('events.json') });
+  const c = new FrigateClient('http://frigate:5000', { fetch });
+  const evs = await c.events({
+    cameras: ['front_door', 'back yard'],
+    labels: ['person'],
+    after: new Date(1734567000500),
+    before: 1734568000,
+    hasSnapshot: true,
+    inProgress: false,
+    limit: 5,
+    minScore: 0.7,
+  });
+  assert.deepEqual(calls[0].query, {
+    cameras: 'front_door,back yard',
+    labels: 'person',
+    after: '1734567000.5',
+    before: '1734568000',
+    has_snapshot: '1',
+    in_progress: '0',
+    limit: '5',
+    min_score: '0.7',
+    include_thumbnails: '0',
+  });
+  assert.ok(evs.length >= 2);
+  const e = evs[0];
+  assert.equal(typeof e.start_time, 'number');
+  assert.equal(typeof e.id, 'string');
+  assert.ok(Array.isArray(e.zones));
+  const done = evs.find((x) => !inProgress(x));
+  assert.ok(done);
+  assert.equal(durationMs(done), Math.round((done.end_time - done.start_time) * 1000));
+});
+
+test('ids are escaped in paths', async () => {
+  const { fetch, calls } = fake({ 'GET /api/events/a%2Fb%20c': () => ({ id: 'a/b c', start_time: '1734567890.5', end_time: null }) });
+  const c = new FrigateClient('http://frigate:5000', { fetch });
+  const e = await c.event('a/b c');
+  assert.equal(calls[0].url, 'http://frigate:5000/api/events/a%2Fb%20c');
+  assert.equal(e.start_time, 1734567890.5);
+  assert.equal(e.end_time, null);
+  assert.ok(inProgress(e));
+});
+
+test('reviews normalize times and pass filters', async () => {
+  const { fetch, calls } = fake({ 'GET /api/review': () => fixture('review.json') });
+  const c = new FrigateClient('http://frigate:5000', { fetch });
+  const rs = await c.reviews({ severity: 'alert', reviewed: false, cameras: ['front_door'] });
+  assert.deepEqual(calls[0].query, { severity: 'alert', reviewed: '0', cameras: 'front_door' });
+  assert.equal(rs[0].start_time, 1734567889.9);
+  assert.equal(rs[0].data.thumb_time, 1734567895.2);
+  assert.equal(rs[1].end_time, null);
+});
+
+test('review start_time as an ISO string still comes back as a number', async () => {
+  const { fetch } = fake({
+    'GET /api/review/r1': () => ({ id: 'r1', camera: 'c', start_time: '2024-12-19T00:24:49.900Z', end_time: '', severity: 'alert', data: { thumb_time: '1734567895.2' } }),
+  });
+  const r = await new FrigateClient('http://f', { fetch }).review('r1');
+  assert.equal(r.start_time, 1734567889.9);
+  assert.equal(r.end_time, null);
+  assert.equal(r.data.thumb_time, 1734567895.2);
+});
+
+test('write calls send JSON, the CSRF header and check success', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/events/e1/sub_label': () => ({ success: true, message: 'ok' }),
+    'POST /api/events/e1/retain': () => ({ success: true }),
+    'DELETE /api/events/e1/retain': () => ({ success: true }),
+    'POST /api/events/e1/description': () => ({ success: false, message: 'Event e1 not found' }),
+    'POST /api/reviews/viewed': () => ({ success: true }),
+    'DELETE /api/events/e1': () => ({ success: true }),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  await c.setSubLabel('e1', 'Bob', 0.9);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { subLabel: 'Bob', subLabelScore: 0.9 });
+  assert.equal(calls[0].init.headers['content-type'], 'application/json');
+  assert.equal(calls[0].init.headers['x-csrf-token'], '1');
+  await c.retainEvent('e1');
+  await c.retainEvent('e1', false);
+  assert.equal(calls[2].init.method, 'DELETE');
+  assert.equal(calls[2].init.headers['x-csrf-token'], '1');
+  assert.equal(calls[2].init.body, undefined);
+  await assert.rejects(c.setDescription('e1', 'x'), (err) => err instanceof FrigateError && /not found/.test(err.message));
+  await c.markReviewed(['r1', 'r2']);
+  assert.deepEqual(JSON.parse(calls[4].init.body), { ids: ['r1', 'r2'], reviewed: true });
+  await assert.rejects(c.markUnreviewed([]), TypeError);
+  await c.deleteEvent('e1');
+});
+
+test('GET requests carry no CSRF or content-type header', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => fixture('stats.json') });
+  const s = await new FrigateClient('http://f', { fetch, headers: { 'x-proxy': 'y' } }).stats();
+  assert.equal(calls[0].init.headers['x-csrf-token'], undefined);
+  assert.equal(calls[0].init.headers['content-type'], undefined);
+  assert.equal(calls[0].init.headers['x-proxy'], 'y');
+  assert.equal(typeof s.service.uptime, 'number');
+  assert.ok(Object.keys(s.cameras).length > 0);
+});
+
+test('createEvent and endEvent bodies', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/events/front%20door/doorbell/create': () => ({ success: true, message: 'ok', event_id: '1734567890.1-abc' }),
+    'PUT /api/events/1734567890.1-abc/end': () => ({ success: true }),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  const id = await c.createEvent('front door', 'doorbell', { subLabel: 'ring', duration: 4.2, preCapture: 3.9 });
+  assert.equal(id, '1734567890.1-abc');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { include_recording: true, sub_label: 'ring', duration: 5, pre_capture: 3 });
+  await c.createEvent('front door', 'doorbell', { open: true, duration: 10, skipRecording: true });
+  assert.deepEqual(JSON.parse(calls[1].init.body), { include_recording: false, duration: null });
+  await c.endEvent(id);
+  assert.deepEqual(JSON.parse(calls[2].init.body), { end_time: null });
+  await c.endEvent(id, new Date(1734567900250));
+  assert.deepEqual(JSON.parse(calls[3].init.body), { end_time: 1734567900.25 });
+});
+
+test('errors carry status, message and body', async () => {
+  const { fetch } = fake({
+    'GET /api/events/x': () => new Response(JSON.stringify({ success: false, message: 'Event not found' }), { status: 404 }),
+    'GET /api/version': () => new Response('<html>bad gateway</html>', { status: 502 }),
+    'GET /api/config': () => new Response(JSON.stringify({ detail: [{ msg: 'field required' }] }), { status: 422 }),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  await assert.rejects(c.event('x'), (err) => {
+    assert.ok(isNotFound(err));
+    assert.equal(err.message, 'frigate: 404: Event not found');
+    assert.match(err.body, /Event not found/);
+    return true;
+  });
+  await assert.rejects(c.version(), (err) => err.status === 502 && /bad gateway/.test(err.message));
+  await assert.rejects(c.config(), (err) => err.status === 422 && /field required/.test(err.message));
+  assert.equal(isNotFound(new Error('x')), false);
+});
+
+test('version handles plain text and JSON strings', async () => {
+  let body = '0.18.4-e078001\n';
+  const { fetch } = fake({ 'GET /api/version': () => new Response(body) });
+  const c = new FrigateClient('http://f', { fetch });
+  assert.equal(await c.version(), '0.18.4-e078001');
+  body = '"0.17.0-abc"';
+  assert.equal(await c.version(), '0.17.0-abc');
+});
+
+test('cameraNames sorts config keys', async () => {
+  const { fetch } = fake({ 'GET /api/config': () => ({ cameras: { porch: {}, driveway: {}, back: {} } }) });
+  assert.deepEqual(await new FrigateClient('http://f', { fetch }).cameraNames(), ['back', 'driveway', 'porch']);
+});
+
+test('media: bytes, options and URLs', async () => {
+  const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+  const { fetch, calls } = fake({
+    'GET /api/events/e1/snapshot.jpg': () => new Response(jpg),
+    'GET /api/front_door/latest.jpg': () => new Response(jpg),
+    'GET /api/events/e1/thumbnail.webp': () => new Response(jpg),
+    'GET /api/events/e1/clip.mp4': () => new Response('mp4data'),
+  });
+  const c = new FrigateClient('http://f:5000', { fetch });
+  const b = await c.eventSnapshot('e1', { boundingBox: true, crop: true, height: 480, quality: 70 });
+  assert.deepEqual([...b], [...jpg]);
+  assert.deepEqual(calls[0].query, { bbox: '1', crop: '1', height: '480', quality: '70' });
+  await c.latestFrame('front_door', { crop: true, timestamp: true });
+  assert.deepEqual(calls[1].query, { timestamp: '1' });
+  await c.eventThumbnail('e1');
+  const clip = await c.eventClip('e1');
+  assert.equal(await clip.text(), 'mp4data');
+  assert.equal(c.snapshotURL('e 1', { boundingBox: true }), 'http://f:5000/api/events/e%201/snapshot.jpg?bbox=1');
+  assert.equal(c.clipURL('e1'), 'http://f:5000/api/events/e1/clip.mp4');
+  assert.equal(c.recordingClipURL('front door', 100, new Date(200500)), 'http://f:5000/api/front%20door/start/100/end/200.5/clip.mp4');
+  assert.equal(c.url('review', { cameras: ['a', 'b'], x: undefined }), 'http://f:5000/api/review?cameras=a%2Cb');
+});
+
+test('recordings', async () => {
+  const { fetch, calls } = fake({
+    'GET /api/porch/recordings': () => [{ id: 'r', start_time: 10.5, end_time: 20.5, duration: 10, segment_size: 1.2, motion: 3, objects: 0 }],
+  });
+  const r = await new FrigateClient('http://f', { fetch }).recordings('porch', { after: 10, before: 30 });
+  assert.deepEqual(calls[0].query, { after: '10', before: '30' });
+  assert.equal(r[0].end_time, 20.5);
+});
+
+function loginResponse(token, cookieName = 'frigate_token') {
+  return new Response('', {
+    status: 200,
+    headers: [['set-cookie', `${cookieName}=${token}; HttpOnly; Max-Age=86400; Path=/; SameSite=lax`]],
+  });
+}
+
+test('login stores the token from the cookie', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/login': () => loginResponse('aaa.bbb.ccc'),
+    'GET /api/stats': () => ({ service: {}, cameras: {}, detectors: {} }),
+  });
+  const c = new FrigateClient('https://f:8971', { fetch });
+  assert.equal(await c.login('viewer', 'pw'), 'aaa.bbb.ccc');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { user: 'viewer', password: 'pw' });
+  assert.equal(calls[0].init.headers.authorization, undefined);
+  await c.stats();
+  assert.equal(calls[1].init.headers.authorization, 'Bearer aaa.bbb.ccc');
+});
+
+test('login with a custom cookie name, and the JWT fallback', async () => {
+  let name = 'my_cookie';
+  const { fetch } = fake({ 'POST /api/login': () => loginResponse('x.y.z', name) });
+  assert.equal(await new FrigateClient('http://f', { fetch, cookieName: 'my_cookie' }).login('u', 'p'), 'x.y.z');
+  name = 'other';
+  assert.equal(await new FrigateClient('http://f', { fetch }).login('u', 'p'), 'x.y.z');
+});
+
+test('login failures', async () => {
+  const { fetch } = fake({
+    'POST /api/login': (u, init) =>
+      JSON.parse(init.body).user === 'bad'
+        ? new Response(JSON.stringify({ message: 'Login failed' }), { status: 401 })
+        : new Response('', { status: 200 }),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  await assert.rejects(c.login('bad', 'p'), (e) => e.status === 401 && e.message === 'frigate: 401: Login failed');
+  await assert.rejects(c.login('ok', 'p'), /no token cookie/);
+  const b = new FrigateClient('http://f', { fetch, credentials: 'include' });
+  assert.equal(await b.login('ok', 'p'), undefined);
+});
+
+test('401 triggers one shared login, then a retry', async () => {
+  let logins = 0;
+  const { fetch, calls } = fake({
+    'POST /api/login': async () => {
+      logins++;
+      await new Promise((r) => setTimeout(r, 20));
+      return loginResponse(`t.${logins}.x`);
+    },
+    'GET /api/version': (u, init) =>
+      init.headers.authorization === 'Bearer t.1.x' ? new Response('0.18.0') : new Response('', { status: 401 }),
+  });
+  const c = new FrigateClient('http://f', { fetch, user: 'u', password: 'p' });
+  const out = await Promise.all([c.version(), c.version(), c.version()]);
+  assert.deepEqual(out, ['0.18.0', '0.18.0', '0.18.0']);
+  assert.equal(logins, 1);
+  assert.equal(c.token, 't.1.x');
+  assert.equal(calls.filter((x) => x.path === '/api/version').length, 6);
+});
+
+test('a second 401 after login is thrown, not looped', async () => {
+  let n = 0;
+  const { fetch } = fake({
+    'POST /api/login': () => loginResponse('a.b.c'),
+    'GET /api/stats': () => {
+      n++;
+      return new Response('', { status: 401 });
+    },
+  });
+  const c = new FrigateClient('http://f', { fetch, user: 'u', password: 'p' });
+  await assert.rejects(c.stats(), (e) => e.status === 401);
+  assert.equal(n, 2);
+});
+
+test('no login attempt without credentials; token option is sent', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => new Response('', { status: 401 }) });
+  await assert.rejects(new FrigateClient('http://f', { fetch, token: 'k.k.k' }).stats(), (e) => e.status === 401);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.headers.authorization, 'Bearer k.k.k');
+});
+
+test('login error clears so a later call can log in again', async () => {
+  let fail = true;
+  const { fetch } = fake({
+    'POST /api/login': () => (fail ? new Response('{"message":"Login failed"}', { status: 429 }) : loginResponse('a.b.c')),
+    'GET /api/stats': (u, init) => (init.headers.authorization ? { ok: 1 } : new Response('', { status: 401 })),
+  });
+  const c = new FrigateClient('http://f', { fetch, user: 'u', password: 'p' });
+  await assert.rejects(c.stats(), (e) => e.status === 429);
+  fail = false;
+  assert.deepEqual(await c.stats(), { ok: 1 });
+});
+
+test('set-cookie parsing without getSetCookie', async () => {
+  const fetch = async () => ({
+    ok: true,
+    status: 200,
+    body: null,
+    headers: { get: (n) => (n === 'set-cookie' ? 'a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT, frigate_token=j.w.t; HttpOnly' : null) },
+    text: async () => '',
+    arrayBuffer: async () => new ArrayBuffer(0),
+  });
+  assert.equal(await new FrigateClient('http://f', { fetch }).login('u', 'p'), 'j.w.t');
+});
+
+test('abort signal is passed through', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => ({}) });
+  const ac = new AbortController();
+  await new FrigateClient('http://f', { fetch }).stats({ signal: ac.signal });
+  assert.equal(calls[0].init.signal, ac.signal);
+});
+
+test('uses the global fetch by default', async () => {
+  const orig = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => new Response(JSON.stringify(url));
+    assert.equal(await new FrigateClient('http://g').getJSON('/x'), 'http://g/api/x');
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+
+test('bad JSON from the server is a FrigateError', async () => {
+  const { fetch } = fake({ 'GET /api/stats': () => new Response('not json') });
+  await assert.rejects(new FrigateClient('http://f', { fetch }).stats(), (e) => e instanceof FrigateError && /decode GET \/stats/.test(e.message));
+});

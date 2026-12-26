@@ -1,0 +1,619 @@
+import { normalizeEvent, normalizeReview, toTimestamp } from './decode.js';
+import type { Event, Recording, ReviewSegment, Severity, Stats } from './types.js';
+
+/** The JWT cookie Frigate sets on login unless `auth.cookie_name` says otherwise. */
+export const DEFAULT_COOKIE_NAME = 'frigate_token';
+
+type G = typeof globalThis;
+/** AbortSignal from your runtime (DOM or Node types), or `unknown` when neither is loaded. */
+export type AbortSignalLike = G extends { AbortSignal: { prototype: infer S } } ? S : unknown;
+
+/** Headers as the client reads them from a response. */
+export interface HeadersLike {
+  get(name: string): string | null;
+  getSetCookie?(): string[];
+}
+
+/** The parts of a fetch Response the client uses. A real Response satisfies it. */
+export interface ResponseLike {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly headers: HeadersLike;
+  /** a ReadableStream in fetch runtimes */
+  readonly body: unknown;
+  text(): Promise<string>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+/** What the client passes to `fetch`. */
+export interface FetchInit {
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+  signal?: AbortSignalLike;
+  credentials?: 'include' | 'same-origin' | 'omit';
+}
+
+/** Any fetch-compatible function: the global fetch, undici, node-fetch and so on. */
+export type FetchLike = (input: string, init: FetchInit) => Promise<ResponseLike>;
+
+export interface ClientOptions {
+  /** Defaults to the global fetch. */
+  fetch?: FetchLike;
+  /** Sent as `Authorization: Bearer <token>`. Use a JWT from `login` earlier, or one your proxy hands out. */
+  token?: string;
+  /**
+   * Logs in with these the first time Frigate answers 401, and again when the token expires. The
+   * request is then retried once. Concurrent 401s share one login, since Frigate rate limits `/login`.
+   */
+  user?: string;
+  password?: string;
+  /** Set this if `auth.cookie_name` is changed in your Frigate config. */
+  cookieName?: string;
+  /** Extra headers on every request, for example for a reverse proxy. */
+  headers?: Record<string, string>;
+  /**
+   * Passed to fetch. In a browser on the Frigate origin, use `"include"` or `"same-origin"` so the
+   * login cookie is used, since browsers do not let scripts read it.
+   */
+  credentials?: 'include' | 'same-origin' | 'omit';
+}
+
+/** Per call options. */
+export interface CallOptions {
+  signal?: AbortSignalLike;
+}
+
+/** A query string value. Arrays are joined with commas, which is what Frigate expects. */
+export type QueryValue = string | number | boolean | Date | readonly string[] | null | undefined;
+export type Query = Record<string, QueryValue>;
+
+/** A time filter: a Date, or Unix seconds as Frigate uses them. */
+export type TimeInput = Date | number;
+
+/** Thrown for any non-2xx response, and for write calls Frigate answers with `success: false`. */
+export class FrigateError extends Error {
+  readonly status: number;
+  /** First 64 KiB of the response body. */
+  readonly body: string;
+  constructor(status: number, message: string, body = '') {
+    super(message);
+    this.name = 'FrigateError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+/** Whether err is a FrigateError with status 404. */
+export function isNotFound(err: unknown): boolean {
+  return err instanceof FrigateError && err.status === 404;
+}
+
+export interface EventsQuery {
+  cameras?: readonly string[];
+  labels?: readonly string[];
+  subLabels?: readonly string[];
+  zones?: readonly string[];
+  /** started after */
+  after?: TimeInput;
+  /** started before */
+  before?: TimeInput;
+  /** Frigate's default is 100 */
+  limit?: number;
+  offset?: number;
+  hasClip?: boolean;
+  hasSnapshot?: boolean;
+  inProgress?: boolean;
+  /** retained events only */
+  favorites?: boolean;
+  minScore?: number;
+  maxScore?: number;
+  /** For example `"date_desc"`, `"date_asc"`, `"score_desc"`. */
+  sort?: string;
+}
+
+/** Frigate returns the last 24 hours when after and before are both left out. */
+export interface ReviewsQuery {
+  cameras?: readonly string[];
+  labels?: readonly string[];
+  zones?: readonly string[];
+  severity?: Severity;
+  reviewed?: boolean;
+  after?: TimeInput;
+  before?: TimeInput;
+  limit?: number;
+}
+
+/** Frigate returns the last hour when after and before are both left out. */
+export interface RecordingsQuery {
+  after?: TimeInput;
+  before?: TimeInput;
+}
+
+export interface SnapshotOptions {
+  /** draw the object box */
+  boundingBox?: boolean;
+  /** draw the timestamp */
+  timestamp?: boolean;
+  /** crop to the object (event snapshots only) */
+  crop?: boolean;
+  /** resize to this height in pixels */
+  height?: number;
+  /** JPEG quality, 1 to 100 */
+  quality?: number;
+}
+
+export interface CreateEventOptions {
+  subLabel?: string;
+  score?: number;
+  /** Seconds. Frigate's default is 30. */
+  duration?: number;
+  /** Keep the event going until `endEvent`. Overrides duration. */
+  open?: boolean;
+  /** Seconds of video before now to include. Defaults to the camera's setting. */
+  preCapture?: number;
+  /** Create the event without keeping a recording for it. */
+  skipRecording?: boolean;
+}
+
+const enc = (s: string): string => encodeURIComponent(s);
+
+function ts(t: TimeInput): string {
+  const n = typeof t === 'number' ? t : toTimestamp(t);
+  if (n === null || !Number.isFinite(n)) throw new TypeError('frigate: invalid time');
+  return String(n);
+}
+
+function snapshotQuery(o: SnapshotOptions | undefined, crop: boolean): Query {
+  if (!o) return {};
+  return {
+    bbox: o.boundingBox ? 1 : undefined,
+    timestamp: o.timestamp ? 1 : undefined,
+    crop: crop && o.crop ? 1 : undefined,
+    height: o.height && o.height > 0 ? Math.round(o.height) : undefined,
+    quality: o.quality && o.quality > 0 ? Math.round(o.quality) : undefined,
+  };
+}
+
+function encodeQuery(q: Query | undefined): string {
+  if (!q) return '';
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(q)) {
+    if (v === undefined || v === null) continue;
+    let s: string;
+    if (Array.isArray(v)) {
+      if (v.length === 0) continue;
+      s = v.join(',');
+    } else if (v instanceof Date) s = ts(v);
+    else if (typeof v === 'boolean') s = v ? '1' : '0';
+    else s = String(v);
+    parts.push(`${enc(k)}=${enc(s)}`);
+  }
+  return parts.length ? `?${parts.join('&')}` : '';
+}
+
+async function readLimited(res: ResponseLike): Promise<string> {
+  try {
+    const t = await res.text();
+    return t.length > 65536 ? t.slice(0, 65536) : t;
+  } catch {
+    return '';
+  }
+}
+
+function errorMessage(status: number, body: string): string {
+  let msg = '';
+  try {
+    const j: unknown = JSON.parse(body);
+    if (typeof j === 'string') msg = j;
+    else if (j && typeof j === 'object') {
+      const o = j as Record<string, unknown>;
+      if (typeof o.message === 'string' && o.message) msg = o.message;
+      else if (typeof o.detail === 'string') msg = o.detail;
+      else if (o.detail !== undefined) msg = JSON.stringify(o.detail);
+    }
+  } catch {
+    msg = body.trim();
+    if (msg.length > 200) msg = msg.slice(0, 200) + '...';
+  }
+  return msg ? `frigate: ${status}: ${msg}` : `frigate: ${status}`;
+}
+
+function splitSetCookie(h: HeadersLike): string[] {
+  if (typeof h.getSetCookie === 'function') {
+    const list = h.getSetCookie();
+    if (list.length) return list;
+  }
+  const joined = h.get('set-cookie');
+  if (!joined) return [];
+  // Combined header: split on commas that start a new name=value pair, not the ones in Expires.
+  return joined.split(/,(?=\s*[^;,=\s]+=)/);
+}
+
+function cookieValue(cookies: string[], name: string): string | undefined {
+  for (const c of cookies) {
+    const first = c.split(';', 1)[0] ?? '';
+    const i = first.indexOf('=');
+    if (i < 0) continue;
+    if (first.slice(0, i).trim() === name) {
+      const v = first.slice(i + 1).trim();
+      if (v) return v;
+    }
+  }
+  return undefined;
+}
+
+/** Client for one Frigate instance. */
+export class FrigateClient {
+  /** The API root, ending in `/api`. */
+  readonly baseURL: string;
+  readonly #fetch: FetchLike;
+  readonly #user: string | undefined;
+  readonly #password: string | undefined;
+  readonly #cookieName: string;
+  readonly #headers: Record<string, string>;
+  readonly #credentials: FetchInit['credentials'];
+  #token: string | undefined;
+  #login: Promise<void> | undefined;
+
+  /**
+   * @param baseURL Frigate's address, such as `http://frigate:5000` or `https://frigate.example.com:8971`.
+   *   A trailing `/api` is optional.
+   */
+  constructor(baseURL: string, options: ClientOptions = {}) {
+    const m = /^(https?:\/\/[^/?#]+)([^?#]*)/i.exec(baseURL.trim());
+    if (!m || !m[1]) throw new TypeError(`frigate: base URL needs http:// or https:// and a host, got ${JSON.stringify(baseURL)}`);
+    if (/^https?:\/\/(?:[^@/]*@)?(?::\d*)?$/i.test(m[1])) throw new TypeError(`frigate: base URL has no host: ${JSON.stringify(baseURL)}`);
+    let path = (m[2] ?? '').replace(/\/+$/, '');
+    if (!path.endsWith('/api')) path += '/api';
+    this.baseURL = m[1] + path;
+    const f = options.fetch ?? (globalThis as unknown as { fetch?: FetchLike }).fetch;
+    if (typeof f !== 'function') throw new TypeError('frigate: no fetch available, pass options.fetch');
+    this.#fetch = options.fetch ?? ((input, init) => f(input, init));
+    this.#token = options.token || undefined;
+    this.#user = options.user || undefined;
+    this.#password = options.password;
+    this.#cookieName = options.cookieName || DEFAULT_COOKIE_NAME;
+    this.#headers = { ...(options.headers ?? {}) };
+    this.#credentials = options.credentials;
+  }
+
+  /** The current JWT, if any. */
+  get token(): string | undefined {
+    return this.#token;
+  }
+
+  /**
+   * The absolute URL for an API path such as `/events/<id>/snapshot.jpg`, for links in
+   * notifications. The path is used as given, so escape IDs yourself (the helper methods do).
+   */
+  url(path: string, query?: Query): string {
+    return this.baseURL + (path.startsWith('/') ? path : '/' + path) + encodeQuery(query);
+  }
+
+  /**
+   * Logs in and keeps the JWT for later requests. Returns the token so you can store it and pass it
+   * as `token` next time. In a browser the cookie is not readable, so this returns undefined and
+   * the browser keeps the session (set `credentials`).
+   */
+  async login(user: string, password: string, opts: CallOptions = {}): Promise<string | undefined> {
+    const res = await this.#fetch(this.url('/login'), {
+      method: 'POST',
+      headers: this.#baseHeaders(true, false),
+      body: JSON.stringify({ user, password }),
+      signal: opts.signal,
+      credentials: this.#credentials,
+    });
+    if (!res.ok) {
+      const body = await readLimited(res);
+      throw new FrigateError(res.status, errorMessage(res.status, body), body);
+    }
+    await readLimited(res);
+    const cookies = splitSetCookie(res.headers);
+    let token = cookieValue(cookies, this.#cookieName);
+    if (!token) {
+      for (const c of cookies) {
+        const v = (c.split(';', 1)[0] ?? '').split('=').slice(1).join('=').trim();
+        if (v.split('.').length === 3) {
+          token = v;
+          break;
+        }
+      }
+    }
+    if (!token) {
+      if (this.#credentials === 'include' || this.#credentials === 'same-origin') return undefined;
+      throw new FrigateError(res.status, 'frigate: login succeeded but no token cookie came back');
+    }
+    this.#token = token;
+    return token;
+  }
+
+  #baseHeaders(json: boolean, auth: boolean, write = json): Record<string, string> {
+    const h: Record<string, string> = { ...this.#headers };
+    if (json) h['content-type'] = 'application/json';
+    // Frigate refuses writes that carry an Origin header (any browser) without this one.
+    if (write) h['x-csrf-token'] = '1';
+    if (auth && this.#token) h['authorization'] = `Bearer ${this.#token}`;
+    return h;
+  }
+
+  async #relogin(rejected: string | undefined, signal: AbortSignalLike | undefined): Promise<void> {
+    if (this.#token && this.#token !== rejected) return;
+    if (!this.#login) {
+      this.#login = this.login(this.#user as string, this.#password ?? '', { signal }).then(
+        () => undefined,
+      );
+      this.#login.then(
+        () => (this.#login = undefined),
+        () => (this.#login = undefined),
+      );
+    }
+    return this.#login;
+  }
+
+  /**
+   * Sends a request to any API path and returns the response when the status is 2xx. `body`, when
+   * set, is sent as JSON. Non-2xx responses throw a FrigateError.
+   */
+  async request(
+    method: string,
+    path: string,
+    init: { query?: Query; body?: unknown; signal?: AbortSignalLike } = {},
+  ): Promise<ResponseLike> {
+    const hasBody = init.body !== undefined;
+    const bodyText = hasBody ? JSON.stringify(init.body) : undefined;
+    const write = !['GET', 'HEAD'].includes(method.toUpperCase());
+    for (let attempt = 0; ; attempt++) {
+      const sent = this.#token;
+      const res = await this.#fetch(this.url(path, init.query), {
+        method,
+        headers: this.#baseHeaders(hasBody, true, write),
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
+        signal: init.signal,
+        credentials: this.#credentials,
+      });
+      if (res.ok) return res;
+      const body = await readLimited(res);
+      if (res.status === 401 && attempt === 0 && this.#user) {
+        await this.#relogin(sent, init.signal);
+        continue;
+      }
+      throw new FrigateError(res.status, errorMessage(res.status, body), body);
+    }
+  }
+
+  /** Fetches an API path and parses the JSON body. Use it for endpoints this package does not wrap. */
+  async getJSON<T = unknown>(path: string, query?: Query, opts: CallOptions = {}): Promise<T> {
+    return this.#json<T>('GET', path, query, undefined, opts);
+  }
+
+  async #json<T>(method: string, path: string, query: Query | undefined, body: unknown, opts: CallOptions): Promise<T> {
+    const res = await this.request(method, path, { query, body, signal: opts.signal });
+    const text = await res.text();
+    try {
+      return JSON.parse(text) as T;
+    } catch (err) {
+      throw new FrigateError(res.status, `frigate: decode ${method} ${path}: ${(err as Error).message}`, text.slice(0, 65536));
+    }
+  }
+
+  async #action<T extends object = object>(method: string, path: string, body: unknown, opts: CallOptions): Promise<T> {
+    const r = await this.#json<{ success?: boolean; message?: string } & T>(method, path, undefined, body, opts);
+    if (!r || r.success !== true) {
+      throw new FrigateError(200, `frigate: ${method} ${path}: ${r?.message ?? 'request failed'}`, JSON.stringify(r));
+    }
+    return r;
+  }
+
+  async #bytes(path: string, query: Query | undefined, opts: CallOptions): Promise<Uint8Array> {
+    const res = await this.request('GET', path, { query, signal: opts.signal });
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  // System
+
+  /** The Frigate version string, such as `"0.18.4-e078001"`. */
+  async version(opts: CallOptions = {}): Promise<string> {
+    const res = await this.request('GET', '/version', { signal: opts.signal });
+    let s = (await res.text()).trim();
+    if (s.startsWith('"')) {
+      try {
+        const j: unknown = JSON.parse(s);
+        if (typeof j === 'string') s = j;
+      } catch {
+        /* keep as is */
+      }
+    }
+    return s;
+  }
+
+  /** `/api/stats`. */
+  stats(opts: CallOptions = {}): Promise<Stats> {
+    return this.getJSON<Stats>('/stats', undefined, opts);
+  }
+
+  /**
+   * The running config. Pick the parts you need; the full config has hundreds of fields and changes
+   * between releases.
+   */
+  config<T = Record<string, unknown>>(opts: CallOptions = {}): Promise<T> {
+    return this.getJSON<T>('/config', undefined, opts);
+  }
+
+  /** The configured camera names, sorted. */
+  async cameraNames(opts: CallOptions = {}): Promise<string[]> {
+    const cfg = await this.getJSON<{ cameras?: Record<string, unknown> }>('/config', undefined, opts);
+    return Object.keys(cfg.cameras ?? {}).sort();
+  }
+
+  // Events
+
+  /** Tracked objects, newest first unless `sort` says otherwise. */
+  async events(q: EventsQuery = {}, opts: CallOptions = {}): Promise<Event[]> {
+    const query: Query = {
+      cameras: q.cameras,
+      labels: q.labels,
+      sub_labels: q.subLabels,
+      zones: q.zones,
+      after: q.after === undefined ? undefined : ts(q.after),
+      before: q.before === undefined ? undefined : ts(q.before),
+      limit: q.limit && q.limit > 0 ? q.limit : undefined,
+      offset: q.offset && q.offset > 0 ? q.offset : undefined,
+      has_clip: q.hasClip,
+      has_snapshot: q.hasSnapshot,
+      in_progress: q.inProgress,
+      favorites: q.favorites,
+      min_score: q.minScore && q.minScore > 0 ? q.minScore : undefined,
+      max_score: q.maxScore && q.maxScore > 0 ? q.maxScore : undefined,
+      include_thumbnails: 0,
+      sort: q.sort || undefined,
+    };
+    const list = await this.getJSON<unknown[]>('/events', query, opts);
+    return (Array.isArray(list) ? list : []).map((e) => normalizeEvent<Event>(e));
+  }
+
+  /** One tracked object. */
+  async event(id: string, opts: CallOptions = {}): Promise<Event> {
+    return normalizeEvent<Event>(await this.getJSON(`/events/${enc(id)}`, undefined, opts));
+  }
+
+  /** Deletes a tracked object and its media. */
+  async deleteEvent(id: string, opts: CallOptions = {}): Promise<void> {
+    await this.#action('DELETE', `/events/${enc(id)}`, undefined, opts);
+  }
+
+  /**
+   * Sets the sub label of a tracked object, for example a name from your own face or plate
+   * recognizer. An empty string clears it.
+   */
+  async setSubLabel(id: string, subLabel: string, score?: number, opts: CallOptions = {}): Promise<void> {
+    const body: Record<string, unknown> = { subLabel };
+    if (score !== undefined && score > 0) body.subLabelScore = score;
+    await this.#action('POST', `/events/${enc(id)}/sub_label`, body, opts);
+  }
+
+  /** Replaces the description of a tracked object. */
+  async setDescription(id: string, description: string, opts: CallOptions = {}): Promise<void> {
+    await this.#action('POST', `/events/${enc(id)}/description`, { description }, opts);
+  }
+
+  /** Keeps a tracked object forever, or clears that mark. */
+  async retainEvent(id: string, retain = true, opts: CallOptions = {}): Promise<void> {
+    await this.#action(retain ? 'POST' : 'DELETE', `/events/${enc(id)}/retain`, undefined, opts);
+  }
+
+  /** Starts a manual event on a camera, for example from a doorbell button. Returns its ID. */
+  async createEvent(camera: string, label: string, o: CreateEventOptions = {}, opts: CallOptions = {}): Promise<string> {
+    const body: Record<string, unknown> = { include_recording: !o.skipRecording };
+    if (o.subLabel) body.sub_label = o.subLabel;
+    if (o.score !== undefined && o.score > 0) body.score = o.score;
+    if (o.open) body.duration = null;
+    else if (o.duration !== undefined && o.duration > 0) body.duration = Math.ceil(o.duration);
+    if (o.preCapture !== undefined && o.preCapture > 0) body.pre_capture = Math.floor(o.preCapture);
+    const r = await this.#action<{ event_id?: string }>('POST', `/events/${enc(camera)}/${enc(label)}/create`, body, opts);
+    return r.event_id ?? '';
+  }
+
+  /** Ends a manual event, now unless `end` is given. */
+  async endEvent(id: string, end?: TimeInput, opts: CallOptions = {}): Promise<void> {
+    const body = { end_time: end === undefined ? null : Number(ts(end)) };
+    await this.#action('PUT', `/events/${enc(id)}/end`, body, opts);
+  }
+
+  // Review
+
+  /** Review items, newest first. */
+  async reviews(q: ReviewsQuery = {}, opts: CallOptions = {}): Promise<ReviewSegment[]> {
+    const query: Query = {
+      cameras: q.cameras,
+      labels: q.labels,
+      zones: q.zones,
+      severity: q.severity,
+      reviewed: q.reviewed,
+      after: q.after === undefined ? undefined : ts(q.after),
+      before: q.before === undefined ? undefined : ts(q.before),
+      limit: q.limit && q.limit > 0 ? q.limit : undefined,
+    };
+    const list = await this.getJSON<unknown[]>('/review', query, opts);
+    return (Array.isArray(list) ? list : []).map(normalizeReview);
+  }
+
+  /** One review item. */
+  async review(id: string, opts: CallOptions = {}): Promise<ReviewSegment> {
+    return normalizeReview(await this.getJSON(`/review/${enc(id)}`, undefined, opts));
+  }
+
+  /** The review item that contains a tracked object. */
+  async reviewForEvent(eventId: string, opts: CallOptions = {}): Promise<ReviewSegment> {
+    return normalizeReview(await this.getJSON(`/review/event/${enc(eventId)}`, undefined, opts));
+  }
+
+  /** Marks review items as reviewed for the logged-in user. */
+  async markReviewed(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
+    await this.#markReviewed(ids, true, opts);
+  }
+
+  /** Clears the reviewed mark for the logged-in user. */
+  async markUnreviewed(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
+    await this.#markReviewed(ids, false, opts);
+  }
+
+  async #markReviewed(ids: readonly string[], reviewed: boolean, opts: CallOptions): Promise<void> {
+    if (!ids.length) throw new TypeError('frigate: no review IDs given');
+    await this.#action('POST', '/reviews/viewed', { ids, reviewed }, opts);
+  }
+
+  // Recordings
+
+  /** Recording segments of one camera. */
+  async recordings(camera: string, q: RecordingsQuery = {}, opts: CallOptions = {}): Promise<Recording[]> {
+    const query: Query = {
+      after: q.after === undefined ? undefined : ts(q.after),
+      before: q.before === undefined ? undefined : ts(q.before),
+    };
+    const list = await this.getJSON<unknown[]>(`/${enc(camera)}/recordings`, query, opts);
+    return (Array.isArray(list) ? list : []).map((r) => normalizeEvent<Recording>(r));
+  }
+
+  /** URL of an MP4 of a camera's recordings between two times. */
+  recordingClipURL(camera: string, start: TimeInput, end: TimeInput): string {
+    return this.url(`/${enc(camera)}/start/${ts(start)}/end/${ts(end)}/clip.mp4`);
+  }
+
+  // Media
+
+  /** The best JPEG snapshot of a tracked object. 404 when the event has none. */
+  eventSnapshot(id: string, o?: SnapshotOptions, opts: CallOptions = {}): Promise<Uint8Array> {
+    return this.#bytes(`/events/${enc(id)}/snapshot.jpg`, snapshotQuery(o, true), opts);
+  }
+
+  /** URL of an event snapshot. Viewing it needs the same auth as the API. */
+  snapshotURL(id: string, o?: SnapshotOptions): string {
+    return this.url(`/events/${enc(id)}/snapshot.jpg`, snapshotQuery(o, true));
+  }
+
+  /** The small thumbnail of a tracked object. */
+  eventThumbnail(id: string, ext: 'webp' | 'jpg' = 'webp', opts: CallOptions = {}): Promise<Uint8Array> {
+    return this.#bytes(`/events/${enc(id)}/thumbnail.${enc(ext)}`, undefined, opts);
+  }
+
+  /** The MP4 clip of a tracked object as a response; read `body` as a stream or call `arrayBuffer()`. */
+  eventClip(id: string, opts: CallOptions = {}): Promise<ResponseLike> {
+    return this.request('GET', `/events/${enc(id)}/clip.mp4`, { signal: opts.signal });
+  }
+
+  /** URL of an event clip. */
+  clipURL(id: string): string {
+    return this.url(`/events/${enc(id)}/clip.mp4`);
+  }
+
+  /** The MP4 clip of a review item as a response. */
+  reviewClip(id: string, opts: CallOptions = {}): Promise<ResponseLike> {
+    return this.request('GET', `/review/${enc(id)}/clip.mp4`, { signal: opts.signal });
+  }
+
+  /** The most recent JPEG frame from a camera. `crop` is ignored here. */
+  latestFrame(camera: string, o?: SnapshotOptions, opts: CallOptions = {}): Promise<Uint8Array> {
+    return this.#bytes(`/${enc(camera)}/latest.jpg`, snapshotQuery(o, false), opts);
+  }
+}

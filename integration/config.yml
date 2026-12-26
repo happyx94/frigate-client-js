@@ -1,0 +1,25 @@
+# Minimal Frigate config for the integration test: one synthetic camera, no detection, no MQTT.
+mqtt:
+  enabled: false
+auth:
+  enabled: true
+detectors:
+  cpu1:
+    type: cpu
+cameras:
+  test_cam:
+    ffmpeg:
+      inputs:
+        - path: testsrc=size=640x360:rate=5
+          input_args: -re -f lavfi
+          roles:
+            - detect
+            - record
+    detect:
+      enabled: false
+      width: 640
+      height: 360
+    record:
+      enabled: true
+    snapshots:
+      enabled: true

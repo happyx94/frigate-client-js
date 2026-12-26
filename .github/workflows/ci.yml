@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: [18, 20, 22, 24]
+        include:
+          - os: windows-latest
+            node: 22
+          - os: macos-latest
+            node: 22
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+
+  deno-bun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci
+      - run: npm run build
+      - name: smoke test
+        run: |
+          cat > smoke.mjs <<'JS'
+          import { FrigateClient, decodeWS } from './dist/esm/index.js';
+          const c = new FrigateClient('http://frigate:5000', { fetch: async (u) => new Response(JSON.stringify([{ id: 'a', start_time: '1.5', end_time: null }])) });
+          const ev = await c.events({ cameras: ['x'] });
+          if (ev[0].start_time !== 1.5) throw new Error('bad events');
+          const m = decodeWS('{"topic":"available","payload":"online"}');
+          if (m.message !== 'online') throw new Error('bad ws');
+          console.log('ok');
+          JS
+          deno run smoke.mjs
+          bun smoke.mjs
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm pack --dry-run
+      - run: npx --yes publint@0.3 --strict
+      - run: npx --yes @arethetypeswrong/cli --pack .
+
+  integration:
+    runs-on: ubuntu-latest
+    env:
+      FRIGATE_URL: http://127.0.0.1:5000
+      FRIGATE_AUTH_URL: https://127.0.0.1:8971
+      FRIGATE_USER: citest
+      FRIGATE_PASSWORD: ci-test-password-1234
+      NODE_TLS_REJECT_UNAUTHORIZED: '0'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Start Frigate
+        run: |
+          mkdir -p /tmp/frigate/config /tmp/frigate/media
+          cp integration/config.yml /tmp/frigate/config/config.yml
+          docker run -d --name frigate --shm-size=256m \
+            -p 5000:5000 -p 8971:8971 \
+            -v /tmp/frigate/config:/config -v /tmp/frigate/media:/media/frigate \
+            ghcr.io/blakeblackshear/frigate:stable
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:5000/api/version; then echo; break; fi
+            sleep 2
+          done
+          curl -fsS -X POST -H 'content-type: application/json' \
+            -d "{\"username\":\"$FRIGATE_USER\",\"password\":\"$FRIGATE_PASSWORD\",\"role\":\"viewer\"}" \
+            http://127.0.0.1:5000/api/users
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:integration
+      - name: Frigate logs
+        if: failure()
+        run: docker logs frigate 2>&1 | tail -200
