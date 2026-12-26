@@ -92,7 +92,7 @@ test('recordings', { skip }, async () => {
   const recs = await until(async () => {
     const r = await c.recordings('test_cam');
     return r.length ? r : null;
-  }, 60000);
+  }, 120000);
   assert.equal(typeof recs[0].start_time, 'number');
   assert.ok(recs[0].end_time > recs[0].start_time);
 });

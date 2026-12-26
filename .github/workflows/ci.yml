@@ -108,4 +108,6 @@ jobs:
           NODE_TLS_REJECT_UNAUTHORIZED: '0'
       - name: Frigate logs
         if: failure()
-        run: docker logs frigate 2>&1 | tail -200
+        run: |
+          docker logs frigate 2>&1 | grep -v '"GET /api\|"POST /api\|"PUT /api\|"DELETE /api' | tail -150
+          docker exec frigate sh -c 'ls -laR /tmp/cache /media/frigate/recordings 2>&1 | head -60'
