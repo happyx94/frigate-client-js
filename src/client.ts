@@ -594,12 +594,13 @@ export class FrigateClient {
 
   // Recordings
 
-  /** Recording segments of one camera. */
+  /** Recording segments of one camera. Defaults to the last hour. */
   async recordings(camera: string, q: RecordingsQuery = {}, opts: CallOptions = {}): Promise<Recording[]> {
-    const query: Query = {
-      after: q.after === undefined ? undefined : ts(q.after),
-      before: q.before === undefined ? undefined : ts(q.before),
-    };
+    // Frigate's own defaults are fixed when the server starts, so it would leave out anything newer.
+    // Send both bounds: the last hour unless the caller says otherwise.
+    const before = q.before === undefined ? Date.now() / 1000 : ts(q.before);
+    const after = q.after === undefined ? Number(before) - 3600 : ts(q.after);
+    const query: Query = { after, before };
     const list = await this.getJSON<unknown[]>(`/${enc(camera)}/recordings`, query, opts);
     return (Array.isArray(list) ? list : []).map((r) => normalizeEvent<Recording>(r));
   }

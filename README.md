@@ -50,7 +50,8 @@ Also covered:
 - events: `event`, `setSubLabel`, `setDescription`, `retainEvent`, `deleteEvent`, manual `createEvent` and `endEvent`
 - media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip`, `latestFrame`, and URL helpers for links in
   notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
-- `recordings`, `stats`, `config`, `cameraNames`, `version`
+- `recordings` (last hour by default; the client always sends both bounds because Frigate's own defaults are
+  fixed at server start), `stats`, `config`, `cameraNames`, `version`
 
 For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
 request to any API path. Every network method takes an optional `{ signal }` last (`request` takes it in its

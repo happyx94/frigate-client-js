@@ -210,6 +210,12 @@ test('recordings', async () => {
   const r = await new FrigateClient('http://f', { fetch }).recordings('porch', { after: 10, before: 30 });
   assert.deepEqual(calls[0].query, { after: '10', before: '30' });
   assert.equal(r[0].end_time, 20.5);
+  // Frigate's server-side defaults are frozen at startup, so the client always sends both bounds.
+  await new FrigateClient('http://f', { fetch }).recordings('porch');
+  const now = Date.now() / 1000;
+  const { after, before } = calls[1].query;
+  assert.ok(Math.abs(Number(before) - now) < 5);
+  assert.equal(Number(before) - Number(after), 3600);
 });
 
 function loginResponse(token, cookieName = 'frigate_token') {
