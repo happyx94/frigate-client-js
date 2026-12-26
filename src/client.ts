@@ -64,7 +64,7 @@ export interface CallOptions {
   signal?: AbortSignalLike;
 }
 
-/** A query string value. Arrays are joined with commas, which is what Frigate expects. */
+/** A query string value. Arrays are joined with commas, which is what Frigate expects, so names can't contain commas. */
 export type QueryValue = string | number | boolean | Date | readonly string[] | null | undefined;
 export type Query = Record<string, QueryValue>;
 
@@ -213,9 +213,10 @@ function errorMessage(status: number, body: string): string {
       else if (o.detail !== undefined) msg = JSON.stringify(o.detail);
     }
   } catch {
-    msg = body.trim();
-    if (msg.length > 200) msg = msg.slice(0, 200) + '...';
+    // HTML error pages from proxies say nothing useful; keep plain text.
+    msg = /^\s*</.test(body) ? '' : body.trim();
   }
+  if (msg.length > 200) msg = msg.slice(0, 200) + '...';
   return msg ? `frigate: ${status}: ${msg}` : `frigate: ${status}`;
 }
 
@@ -243,6 +244,34 @@ function cookieValue(cookies: string[], name: string): string | undefined {
   return undefined;
 }
 
+interface SignalLike {
+  readonly aborted: boolean;
+  readonly reason?: unknown;
+  addEventListener(type: 'abort', fn: () => void, opts?: { once?: boolean }): void;
+  removeEventListener(type: 'abort', fn: () => void): void;
+}
+
+function raceSignal<T>(p: Promise<T>, signal: AbortSignalLike | undefined): Promise<T> {
+  const s = signal as SignalLike | undefined;
+  if (!s || typeof s.addEventListener !== 'function') return p;
+  const abortError = (): unknown => s.reason ?? new Error('This operation was aborted');
+  if (s.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortError());
+    s.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => {
+        s.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e: unknown) => {
+        s.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
 /** Client for one Frigate instance. */
 export class FrigateClient {
   /** The API root, ending in `/api`. */
@@ -264,6 +293,7 @@ export class FrigateClient {
     const m = /^(https?:\/\/[^/?#]+)([^?#]*)/i.exec(baseURL.trim());
     if (!m || !m[1]) throw new TypeError(`frigate: base URL needs http:// or https:// and a host, got ${JSON.stringify(baseURL)}`);
     if (/^https?:\/\/(?:[^@/]*@)?(?::\d*)?$/i.test(m[1])) throw new TypeError(`frigate: base URL has no host: ${JSON.stringify(baseURL)}`);
+    if (m[1].includes('@')) throw new TypeError('frigate: put credentials in options.user and options.password, not in the URL');
     let path = (m[2] ?? '').replace(/\/+$/, '');
     if (!path.endsWith('/api')) path += '/api';
     this.baseURL = m[1] + path;
@@ -312,17 +342,16 @@ export class FrigateClient {
     const cookies = splitSetCookie(res.headers);
     let token = cookieValue(cookies, this.#cookieName);
     if (!token) {
-      for (const c of cookies) {
-        const v = (c.split(';', 1)[0] ?? '').split('=').slice(1).join('=').trim();
-        if (v.split('.').length === 3) {
-          token = v;
-          break;
-        }
-      }
+      // Named cookie missing (auth.cookie_name changed?). Accept a JWT only if it is the only one,
+      // so a proxy's cookie is never sent to Frigate by mistake.
+      const jwts = cookies
+        .map((c) => (c.split(';', 1)[0] ?? '').split('=').slice(1).join('=').trim())
+        .filter((v) => v.split('.').length === 3);
+      if (jwts.length === 1) token = jwts[0];
     }
     if (!token) {
       if (this.#credentials === 'include' || this.#credentials === 'same-origin') return undefined;
-      throw new FrigateError(res.status, 'frigate: login succeeded but no token cookie came back');
+      throw new FrigateError(res.status, `frigate: login succeeded but no ${this.#cookieName} cookie came back; set cookieName if auth.cookie_name is changed`);
     }
     this.#token = token;
     return token;
@@ -340,15 +369,15 @@ export class FrigateClient {
   async #relogin(rejected: string | undefined, signal: AbortSignalLike | undefined): Promise<void> {
     if (this.#token && this.#token !== rejected) return;
     if (!this.#login) {
-      this.#login = this.login(this.#user as string, this.#password ?? '', { signal }).then(
-        () => undefined,
-      );
-      this.#login.then(
+      // No signal here: one caller giving up must not fail the login the others are waiting on.
+      const p = this.login(this.#user as string, this.#password ?? '').then(() => undefined);
+      this.#login = p;
+      p.then(
         () => (this.#login = undefined),
         () => (this.#login = undefined),
       );
     }
-    return this.#login;
+    return raceSignal(this.#login, signal);
   }
 
   /**

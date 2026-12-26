@@ -23,7 +23,7 @@ export interface Attribute {
 /** How Frigate ranks a review item. */
 export type Severity = 'alert' | 'detection';
 
-/** A tracked object as stored by Frigate and returned by `/api/events`. */
+/** A tracked object as stored by Frigate and returned by `/api/events`. Also exported as `FrigateEvent`. */
 export interface Event {
   id: string;
   camera: string;
@@ -273,3 +273,6 @@ export type FrigateMessage =
   | { topic: 'tracked_object_update'; message: TrackedObjectUpdate }
   | { topic: 'triggers'; message: TriggerMessage }
   | { topic: 'available'; message: Availability };
+
+/** Alias of {@link Event} that doesn't clash with the DOM Event type. */
+export type FrigateEvent = Event;

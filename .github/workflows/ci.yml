@@ -69,7 +69,7 @@ jobs:
       - run: npm ci
       - run: npm pack --dry-run
       - run: npx --yes publint@0.3 --strict
-      - run: npx --yes @arethetypeswrong/cli --pack .
+      - run: npx --yes @arethetypeswrong/cli@0.18 --pack .
 
   integration:
     runs-on: ubuntu-latest
@@ -78,7 +78,6 @@ jobs:
       FRIGATE_AUTH_URL: https://127.0.0.1:8971
       FRIGATE_USER: citest
       FRIGATE_PASSWORD: ci-test-password-1234
-      NODE_TLS_REJECT_UNAUTHORIZED: '0'
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -91,17 +90,22 @@ jobs:
           docker run -d --name frigate --shm-size=256m \
             -p 5000:5000 -p 8971:8971 \
             -v /tmp/frigate/config:/config -v /tmp/frigate/media:/media/frigate \
-            ghcr.io/blakeblackshear/frigate:stable
+            ghcr.io/blakeblackshear/frigate:0.18.4
+          ready=
           for i in $(seq 1 90); do
-            if curl -fsS http://127.0.0.1:5000/api/version; then echo; break; fi
+            if curl -fsS http://127.0.0.1:5000/api/version; then echo; ready=1; break; fi
             sleep 2
           done
+          if [ -z "$ready" ]; then docker logs frigate 2>&1 | tail -100; exit 1; fi
           curl -fsS -X POST -H 'content-type: application/json' \
             -d "{\"username\":\"$FRIGATE_USER\",\"password\":\"$FRIGATE_PASSWORD\",\"role\":\"viewer\"}" \
             http://127.0.0.1:5000/api/users
       - run: npm ci
       - run: npm run build
       - run: npm run test:integration
+        env:
+          # 8971 serves a self-signed certificate
+          NODE_TLS_REJECT_UNAUTHORIZED: '0'
       - name: Frigate logs
         if: failure()
         run: docker logs frigate 2>&1 | tail -200

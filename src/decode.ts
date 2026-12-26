@@ -19,6 +19,7 @@ export const TOPICS = Object.freeze(['events', 'reviews', 'tracked_object_update
 
 /** Thrown by the decoders for topics with no type here, such as per-camera counts and ON/OFF states. */
 export class UnhandledTopicError extends Error {
+  /** The full topic as it came, including the MQTT prefix. */
   readonly topic: string;
   /** The payload as it came, for topics you want to handle yourself. */
   readonly payload: unknown;
@@ -35,7 +36,7 @@ const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !
 
 /**
  * Turns a Frigate time into a number of Unix seconds. Accepts a number, a numeric string or an
- * ISO 8601 string. Returns null for null, undefined, empty strings and anything unparseable.
+ * ISO 8601 string (read as UTC when it has no offset, which is how Frigate writes them). Returns null for null, undefined, empty strings and anything unparseable.
  */
 export function toTimestamp(v: unknown): Timestamp | null {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
@@ -48,7 +49,8 @@ export function toTimestamp(v: unknown): Timestamp | null {
     if (s === '') return null;
     const n = Number(s);
     if (Number.isFinite(n)) return n;
-    const ms = Date.parse(s);
+    const iso = /^\d{4}-\d{2}-\d{2}T[^Z+]*$/.test(s) && !/[+-]\d{2}:?\d{2}$/.test(s) ? s + 'Z' : s;
+    const ms = Date.parse(iso);
     return Number.isNaN(ms) ? null : ms / 1000;
   }
   return null;
@@ -170,6 +172,9 @@ function decodeTopic(name: string, payload: unknown, raw: unknown): FrigateMessa
       return { topic: name, message: m as unknown as TriggerMessage };
     }
     case 'available': {
+      if (typeof payload !== 'string' && !(payload instanceof Uint8Array) && !(payload instanceof ArrayBuffer)) {
+        throw new SyntaxError('frigate: decode available: payload is not a string');
+      }
       const s = typeof payload === 'string' ? payload : bytesToString(payload);
       return { topic: name, message: s.trim() as Availability };
     }
@@ -188,7 +193,9 @@ export function decodeMQTT(prefix: string, topic: string, payload: string | Uint
   if (!topic.startsWith(p)) {
     throw new UnhandledTopicError(topic, payload, `outside prefix ${JSON.stringify(prefix)}`);
   }
-  return decodeTopic(topic.slice(p.length), payload, payload);
+  const name = topic.slice(p.length);
+  if (!(TOPICS as readonly string[]).includes(name)) throw new UnhandledTopicError(topic, payload);
+  return decodeTopic(name, payload, payload);
 }
 
 /**

@@ -53,13 +53,14 @@ test('manual event lifecycle', { skip }, async () => {
   assert.equal(typeof ev.start_time, 'number');
   assert.ok(inProgress(ev));
 
+  await c.endEvent(id);
+  await until(async () => !inProgress(await c.event(id)));
   await c.setSubLabel(id, 'Alice', 0.8);
   await c.setDescription(id, 'integration test');
   await c.retainEvent(id, true);
-  await c.endEvent(id);
   const done = await until(async () => {
     const e = await c.event(id);
-    return !inProgress(e) && e.sub_label === 'Alice' ? e : null;
+    return e.sub_label === 'Alice' && e.retain_indefinitely ? e : null;
   });
   assert.equal(done.data.description, 'integration test');
   assert.equal(done.retain_indefinitely, true);

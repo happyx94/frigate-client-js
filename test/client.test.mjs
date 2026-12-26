@@ -28,6 +28,7 @@ test('base URL gets /api appended once', () => {
   assert.throws(() => new FrigateClient('frigate:5000', { fetch: f }), TypeError);
   assert.throws(() => new FrigateClient('ftp://frigate', { fetch: f }), TypeError);
   assert.throws(() => new FrigateClient('http://', { fetch: f }), TypeError);
+  assert.throws(() => new FrigateClient('http://u:p@frigate:5000', { fetch: f }), /options.user/);
 });
 
 test('events builds the query and decodes the list', async () => {
@@ -160,7 +161,7 @@ test('errors carry status, message and body', async () => {
     assert.match(err.body, /Event not found/);
     return true;
   });
-  await assert.rejects(c.version(), (err) => err.status === 502 && /bad gateway/.test(err.message));
+  await assert.rejects(c.version(), (err) => err.status === 502 && err.message === 'frigate: 502' && /bad gateway/.test(err.body));
   await assert.rejects(c.config(), (err) => err.status === 422 && /field required/.test(err.message));
   assert.equal(isNotFound(new Error('x')), false);
 });
@@ -239,6 +240,33 @@ test('login with a custom cookie name, and the JWT fallback', async () => {
   assert.equal(await new FrigateClient('http://f', { fetch }).login('u', 'p'), 'x.y.z');
 });
 
+test('login ignores a lone non-Frigate cookie when several JWTs come back', async () => {
+  const fetch = async () =>
+    new Response('', { status: 200, headers: [['set-cookie', 'CF_Authorization=a.b.c; Path=/'], ['set-cookie', 'other=d.e.f; Path=/']] });
+  await assert.rejects(new FrigateClient('http://f', { fetch }).login('u', 'p'), /no frigate_token cookie/);
+});
+
+test('one caller aborting does not fail the shared login for the others', async () => {
+  let logins = 0;
+  const { fetch } = fake({
+    'POST /api/login': async (u, init) => {
+      logins++;
+      assert.equal(init.signal, undefined);
+      await new Promise((r) => setTimeout(r, 30));
+      return loginResponse('s.h.d');
+    },
+    'GET /api/version': (u, init) => (init.headers.authorization ? new Response('0.18.4') : new Response('', { status: 401 })),
+  });
+  const c = new FrigateClient('http://f', { fetch, user: 'u', password: 'p' });
+  const ac = new AbortController();
+  const first = c.version({ signal: ac.signal });
+  const second = c.version();
+  setTimeout(() => ac.abort(), 5);
+  await assert.rejects(first, (e) => e.name === 'AbortError');
+  assert.equal(await second, '0.18.4');
+  assert.equal(logins, 1);
+});
+
 test('login failures', async () => {
   const { fetch } = fake({
     'POST /api/login': (u, init) =>
@@ -248,7 +276,7 @@ test('login failures', async () => {
   });
   const c = new FrigateClient('http://f', { fetch });
   await assert.rejects(c.login('bad', 'p'), (e) => e.status === 401 && e.message === 'frigate: 401: Login failed');
-  await assert.rejects(c.login('ok', 'p'), /no token cookie/);
+  await assert.rejects(c.login('ok', 'p'), /no frigate_token cookie/);
   const b = new FrigateClient('http://f', { fetch, credentials: 'include' });
   assert.equal(await b.login('ok', 'p'), undefined);
 });

@@ -95,7 +95,7 @@ test('tracked_object_update, triggers and available', () => {
 
 test('unhandled topics and bad payloads', () => {
   for (const t of ['frigate/front_door/person', 'frigate/front_door/detect/state', 'other/events', 'frigate']) {
-    assert.throws(() => decodeMQTT('frigate', t, '1'), (e) => e instanceof UnhandledTopicError && e.payload === '1');
+    assert.throws(() => decodeMQTT('frigate', t, '1'), (e) => e instanceof UnhandledTopicError && e.payload === '1' && e.topic === t);
   }
   assert.throws(() => decodeMQTT('frigate', 'frigate/events', '{'), (e) => e instanceof SyntaxError);
   assert.throws(() => decodeMQTT('frigate', 'frigate/events', '[]'), SyntaxError);
@@ -118,6 +118,7 @@ test('decodeWS with string, object and unknown payloads', () => {
     (e) => e instanceof UnhandledTopicError && e.topic === 'camera_activity' && e.payload === '{"front_door":{}}',
   );
   assert.throws(() => decodeWS('nope'), SyntaxError);
+  assert.throws(() => decodeWS({ topic: 'available', payload: 5 }), SyntaxError);
   assert.throws(() => decodeWS('{"payload":1}'), SyntaxError);
 });
 
@@ -125,6 +126,8 @@ test('time and name helpers', () => {
   assert.equal(toTimestamp(1.5), 1.5);
   assert.equal(toTimestamp('1734567889.9'), 1734567889.9);
   assert.equal(toTimestamp('2024-12-19T00:24:49.900Z'), 1734567889.9);
+  assert.equal(toTimestamp('2024-12-19T00:24:49.900'), 1734567889.9);
+  assert.equal(toTimestamp('2024-12-18T19:24:49.900-05:00'), 1734567889.9);
   assert.equal(toTimestamp(new Date(1500)), 1.5);
   assert.equal(toTimestamp(''), null);
   assert.equal(toTimestamp(null), null);

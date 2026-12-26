@@ -9,6 +9,9 @@ detectors:
 cameras:
   test_cam:
     ffmpeg:
+      # lavfi gives raw video, which the default record args can't copy into mp4, so encode it.
+      output_args:
+        record: -f segment -segment_time 10 -segment_format mp4 -reset_timestamps 1 -strftime 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -an
       inputs:
         - path: testsrc=size=640x360:rate=5
           input_args: -re -f lavfi

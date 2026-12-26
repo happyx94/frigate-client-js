@@ -53,7 +53,8 @@ Also covered:
 - `recordings`, `stats`, `config`, `cameraNames`, `version`
 
 For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
-request to any API path. Every method takes an optional `{ signal }` last, for timeouts:
+request to any API path. Every network method takes an optional `{ signal }` last (`request` takes it in its
+second argument), for timeouts:
 
 ```ts
 await frigate.stats({ signal: AbortSignal.timeout(5000) });
@@ -61,7 +62,7 @@ await frigate.stats({ signal: AbortSignal.timeout(5000) });
 
 ## Auth
 
-Port 5000 has no auth. On the authenticated port (8971 by default) pass a user and password. The client logs in on
+Port 5000 has no auth and acts as admin, so keep it off the network. On the authenticated port (8971 by default) pass a user and password. The client logs in on
 the first 401, keeps the token, and logs in again when it expires. Concurrent requests share one login, since
 Frigate rate limits `/login`.
 
@@ -72,7 +73,9 @@ const frigate = new FrigateClient('https://frigate.example.com:8971', {
 });
 ```
 
-Or pass a JWT you already have as `token`. `frigate.token` holds the current one so you can store it.
+Or pass a JWT you already have as `token`. `frigate.token` holds the current one so you can store it. A token on
+its own expires after Frigate's `auth.session_length` (24 hours by default); pass the user and password too if the
+client should keep working after that.
 
 If you changed `auth.cookie_name` in your Frigate config, set `cookieName` to match.
 
@@ -125,6 +128,9 @@ at `/ws`, pass each frame to `decodeWS`.
 - Event boxes from the REST API are relative (0 to 1) `[x, y, w, h]`. Boxes in MQTT messages are pixels
   `[x1, y1, x2, y2]`. That is how Frigate sends them.
 - Field names stay snake_case as on the wire, so the types also fit responses you fetch with `getJSON`.
+- `Event` is also exported as `FrigateEvent`, for code that also uses the DOM `Event` type.
+- Array filters are sent comma separated, as Frigate expects, so camera and label names can't contain commas.
+- The type definitions need TypeScript 5.0 or newer.
 
 ## License
 
