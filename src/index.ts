@@ -5,6 +5,7 @@ export {
   DEFAULT_COOKIE_NAME,
   type ClientOptions,
   type ProxyAuth,
+  type TokenTransport,
   type HeaderPair,
   type CallOptions,
   type FetchLike,

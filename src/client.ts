@@ -40,7 +40,10 @@ export type FetchLike = (input: string, init: FetchInit) => Promise<ResponseLike
 export interface ClientOptions {
   /** Defaults to the global fetch. */
   fetch?: FetchLike;
-  /** Sent as `Authorization: Bearer <token>`. Use a JWT from `login` earlier, or one your proxy hands out. */
+  /**
+   * A JWT from an earlier login, or one your proxy hands out. Sent the way `tokenTransport` says,
+   * `Authorization: Bearer <token>` by default.
+   */
   token?: string;
   /**
    * Logs in with these the first time Frigate answers 401, and again when the token expires. The
@@ -51,6 +54,15 @@ export interface ClientOptions {
   /** Set this if `auth.cookie_name` is changed in your Frigate config. */
   cookieName?: string;
   /**
+   * How the token goes to Frigate. `"bearer"` (the default) sends `Authorization: Bearer <token>`,
+   * which Frigate never refreshes. `"cookie"` sends it as Frigate's session cookie. Frigate then
+   * sends back a new token when a call comes within `auth.refresh_time` of expiry, and the client
+   * switches to it, so a saved token keeps working while it's used. It also leaves `Authorization`
+   * free for a proxy in front of Frigate. Cookie mode needs a fetch that lets scripts set `Cookie`
+   * and read `Set-Cookie`, such as Node, Deno or Bun. Browsers allow neither.
+   */
+  tokenTransport?: TokenTransport;
+  /**
    * Frigate's proxy auth headers, sent on every request, the login included. Use it when the Frigate
    * config sets `proxy.auth_secret`, or to send the user and role headers from `proxy.header_map`.
    */
@@ -59,8 +71,10 @@ export interface ClientOptions {
    * Extra headers on every request, the login included, such as a service token for a proxy in front
    * of Frigate. A Headers object or a list of pairs also works. Names are case-insensitive and can't
    * repeat. They can't replace `Host`, `Content-Type`, `Content-Length`, `X-CSRF-Token` or the
-   * connection headers, nor `Authorization` when `token` or `user` is set, since the client sends
-   * those itself. An `Authorization` here also means `login()` can't be used.
+   * connection headers, nor `Authorization` when `token` or `user` is set in bearer mode, since the
+   * client sends those itself. In bearer mode an `Authorization` here also means `login()` can't be
+   * used; switch `tokenTransport` to `"cookie"` for that. In cookie mode a `Cookie` here, such as a
+   * proxy's session cookie, is sent ahead of Frigate's, and can't carry Frigate's cookie itself.
    */
   headers?: Record<string, string>;
   /**
@@ -69,6 +83,9 @@ export interface ClientOptions {
    */
   credentials?: 'include' | 'same-origin' | 'omit';
 }
+
+/** How the client sends its token. See `ClientOptions.tokenTransport`. */
+export type TokenTransport = 'bearer' | 'cookie';
 
 /** One header, named as in the Frigate config. */
 export interface HeaderPair {
@@ -257,7 +274,13 @@ function headerPairs(extra: unknown): [string, unknown][] {
 
 // Proxy headers first, then the extra ones, all lowercase and trimmed the way fetch trims them.
 // Errors name the header but never repeat its value, which may be a secret.
-function buildHeaders(proxy: ProxyAuth | undefined, extra: unknown, ownAuth: boolean): Record<string, string> {
+function buildHeaders(
+  proxy: ProxyAuth | undefined,
+  extra: unknown,
+  ownAuth: boolean,
+  cookieMode: boolean,
+  cookieName: string,
+): Record<string, string> {
   const pairs: [string, unknown, boolean][] = [];
   if (proxy) {
     if (proxy.secret !== undefined) pairs.push(['X-Proxy-Secret', proxy.secret, true]);
@@ -281,14 +304,34 @@ function buildHeaders(proxy: ProxyAuth | undefined, extra: unknown, ownAuth: boo
       throw new TypeError(`frigate: header ${name} has a line break or a character outside Latin-1`);
     }
     if (fromProxy && value === '') throw new TypeError(`frigate: proxy header ${name} is empty`);
-    if (ALWAYS_RESERVED.has(key) || (ownAuth && key === 'authorization')) {
+    if (ALWAYS_RESERVED.has(key) || (ownAuth && !cookieMode && key === 'authorization')) {
       throw new TypeError(`frigate: header ${name} is set by the client and can't be replaced`);
+    }
+    if (cookieMode && key === 'authorization' && /^bearer\s/i.test(value)) {
+      // Frigate reads a Bearer header before the cookie, so the cookie would never be used.
+      throw new TypeError(`frigate: header ${name} carries a Bearer token, which Frigate would use instead of the cookie`);
+    }
+    if (cookieMode && key === 'cookie' && cookieNames(value).includes(cookieName)) {
+      throw new TypeError(`frigate: header ${name} already has ${cookieName}, which the client sends itself`);
     }
     if (Object.prototype.hasOwnProperty.call(out, key)) throw new TypeError(`frigate: header ${name} is given twice`);
     out[key] = value;
   }
   return out;
 }
+
+function cookieNames(header: string): string[] {
+  return header
+    .split(';')
+    .map((p) => (p.split('=', 1)[0] ?? '').trim())
+    .filter(Boolean);
+}
+
+// RFC 6265 token (cookie name) and cookie-octet (value) rules.
+const COOKIE_NAME = HEADER_NAME;
+const COOKIE_VALUE = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
+// A JWT is three base64url parts.
+const looksLikeJWT = (v: string): boolean => /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/.test(v);
 
 async function readLimited(res: ResponseLike): Promise<string> {
   try {
@@ -378,6 +421,7 @@ export class FrigateClient {
   readonly #user: string | undefined;
   readonly #password: string | undefined;
   readonly #cookieName: string;
+  readonly #cookieMode: boolean;
   readonly #headers: Record<string, string>;
   readonly #credentials: FetchInit['credentials'];
   #token: string | undefined;
@@ -402,7 +446,28 @@ export class FrigateClient {
     this.#user = options.user || undefined;
     this.#password = options.password;
     this.#cookieName = options.cookieName || DEFAULT_COOKIE_NAME;
-    this.#headers = buildHeaders(options.proxy, options.headers, Boolean(this.#token || this.#user));
+    const transport = options.tokenTransport ?? 'bearer';
+    if (transport !== 'bearer' && transport !== 'cookie') {
+      throw new TypeError('frigate: tokenTransport must be "bearer" or "cookie"');
+    }
+    this.#cookieMode = transport === 'cookie';
+    if (this.#cookieMode && (options.credentials === 'include' || options.credentials === 'same-origin')) {
+      // That's the browser setup, where a script's Cookie header is dropped without a word.
+      throw new TypeError('frigate: tokenTransport "cookie" is for runtimes that can set Cookie; in a browser leave it at "bearer" and let credentials carry the session');
+    }
+    if (this.#cookieMode) {
+      if (!COOKIE_NAME.test(this.#cookieName)) throw new TypeError('frigate: cookieName has characters a Cookie header can\'t carry');
+      if (this.#token !== undefined && !COOKIE_VALUE.test(this.#token)) {
+        throw new TypeError('frigate: token has characters a Cookie header can\'t carry');
+      }
+    }
+    this.#headers = buildHeaders(
+      options.proxy,
+      options.headers,
+      Boolean(this.#token || this.#user),
+      this.#cookieMode,
+      this.#cookieName,
+    );
     this.#credentials = options.credentials;
   }
 
@@ -412,10 +477,10 @@ export class FrigateClient {
   }
 
   /**
-   * The headers an authenticated GET would carry right now: proxy and extra headers plus
-   * `Authorization` when there is a token. For players and image loaders that fetch the URLs from
-   * `url`, `clipURL` and friends themselves. The token in them is a copy, so take fresh headers
-   * after a login.
+   * The headers an authenticated GET would carry right now: proxy and extra headers plus the token,
+   * as `Authorization` or, in cookie mode, `Cookie`. For players and image loaders that fetch the
+   * URLs from `url`, `clipURL` and friends themselves. The token in them is a copy, and a refresh the
+   * player gets back doesn't reach the client, so take fresh headers after `token` changes.
    */
   requestHeaders(): Record<string, string> {
     return this.#baseHeaders(false, true, false);
@@ -435,9 +500,9 @@ export class FrigateClient {
    * the browser keeps the session (set `credentials`).
    */
   async login(user: string, password: string, opts: CallOptions = {}): Promise<string | undefined> {
-    if (!this.#user && !this.#token && 'authorization' in this.#headers) {
+    if (!this.#cookieMode && !this.#user && !this.#token && 'authorization' in this.#headers) {
       // The token would replace the proxy's own Authorization on every later request.
-      throw new TypeError('frigate: headers set Authorization, so a Frigate token has nowhere to go; drop it or log in through the proxy another way');
+      throw new TypeError('frigate: headers set Authorization, so a bearer token has nowhere to go; use tokenTransport: "cookie"');
     }
     const res = await this.#fetch(this.url('/login'), {
       method: 'POST',
@@ -453,7 +518,7 @@ export class FrigateClient {
     await readLimited(res);
     const cookies = splitSetCookie(res.headers);
     let token = cookieValue(cookies, this.#cookieName);
-    if (!token) {
+    if (!token && !this.#cookieMode) {
       // Named cookie missing (auth.cookie_name changed?). Accept a JWT only if it is the only one,
       // so a proxy's cookie is never sent to Frigate by mistake.
       const jwts = cookies
@@ -465,6 +530,9 @@ export class FrigateClient {
       if (this.#credentials === 'include' || this.#credentials === 'same-origin') return undefined;
       throw new FrigateError(res.status, `frigate: login succeeded but no ${this.#cookieName} cookie came back; set cookieName if auth.cookie_name is changed`);
     }
+    if (this.#cookieMode && !COOKIE_VALUE.test(token)) {
+      throw new FrigateError(res.status, 'frigate: login returned a token a Cookie header can\'t carry');
+    }
     this.#token = token;
     return token;
   }
@@ -474,8 +542,24 @@ export class FrigateClient {
     if (json) h['content-type'] = 'application/json';
     // Frigate refuses writes that carry an Origin header (any browser) without this one.
     if (write) h['x-csrf-token'] = '1';
-    if (auth && this.#token) h['authorization'] = `Bearer ${this.#token}`;
+    if (auth && this.#token) {
+      if (this.#cookieMode) {
+        const own = `${this.#cookieName}=${this.#token}`;
+        h['cookie'] = h['cookie'] ? `${h['cookie']}; ${own}` : own;
+      } else {
+        h['authorization'] = `Bearer ${this.#token}`;
+      }
+    }
     return h;
+  }
+
+  // In cookie mode Frigate answers a call near the token's expiry with a new one. Take it only from
+  // the named cookie, and only while the token sent is still the current one, so an older refresh
+  // never replaces a newer login.
+  #adoptRefreshed(res: ResponseLike, sent: string | undefined): void {
+    if (!this.#cookieMode || !sent || this.#token !== sent) return;
+    const fresh = cookieValue(splitSetCookie(res.headers), this.#cookieName);
+    if (fresh && fresh !== sent && COOKIE_VALUE.test(fresh) && looksLikeJWT(fresh)) this.#token = fresh;
   }
 
   async #relogin(rejected: string | undefined, signal: AbortSignalLike | undefined): Promise<void> {
@@ -513,6 +597,7 @@ export class FrigateClient {
         signal: init.signal,
         credentials: this.#credentials,
       });
+      this.#adoptRefreshed(res, sent);
       if (res.ok) return res;
       const body = await readLimited(res);
       if (res.status === 401 && attempt === 0 && this.#user) {

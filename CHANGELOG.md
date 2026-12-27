@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0
+
+Added:
+
+- `tokenTransport: 'cookie'` sends the token as Frigate's session cookie instead of `Authorization: Bearer`. Frigate
+  refreshes only cookie tokens. A call near expiry gets a new token back and the client switches to it, so `token`
+  always has the latest one. It needs a fetch that can set `Cookie`, such as Node, Deno or Bun.
+- In cookie mode `Authorization` in `headers` is allowed together with `user`, `token` and `login()`, for a proxy
+  that wants basic auth. A `Cookie` in `headers` is sent ahead of Frigate's, and `requestHeaders()` carries the
+  token as `Cookie`.
+- `TokenTransport` type.
+
+Changed:
+
+- In bearer mode, the `login()` error for an `Authorization` in `headers` now points to cookie mode.
+
 ## 0.2.0
 
 Breaking:

@@ -80,6 +80,26 @@ client should keep working after that.
 
 If you changed `auth.cookie_name` in your Frigate config, set `cookieName` to match.
 
+### Sessions that refresh themselves
+
+Frigate only refreshes a token that comes in its session cookie. With `tokenTransport: 'cookie'` the client sends
+the token that way, and a call made within `auth.refresh_time` (30 minutes by default) of expiry gets a new token
+back. The client switches to it, and `frigate.token` always has the latest one to save:
+
+```ts
+const frigate = new FrigateClient('https://frigate.example.com:8971', { token: saved, tokenTransport: 'cookie' });
+await frigate.stats();
+saved = frigate.token ?? saved;
+```
+
+A token sent as `Authorization: Bearer` (the default) works until it expires, and then the client logs in again if
+it has a user and password. After a password change, Frigate refuses to refresh a cookie token issued before it,
+so that token gets a 401 once it's inside the refresh window. A bearer token keeps working until it expires.
+
+Refreshes happen on the authenticated port (8971, or a proxy in front of it), never on 5000. Cookie mode needs a
+fetch that lets scripts set `Cookie` and read `Set-Cookie`. Node, Deno and Bun do; browsers don't (see below), and
+React Native's own cookie store may get in the way, so it's untested there.
+
 ### Proxies
 
 If the Frigate config sets `proxy.auth_secret`, pass it as `proxy.secret`. Every authenticated request on 8971
@@ -99,16 +119,32 @@ const frigate = new FrigateClient('https://nvr.internal:8971', {
 Anything else a proxy in front of Frigate wants, like an access service token, goes in `headers`. Both go on every
 request, the login included. A Headers object or a list of pairs works too. The client refuses names it or fetch
 sets itself (`Host`, `Content-Type`, `Content-Length`, `X-CSRF-Token`, the connection headers, and `Authorization`
-when `token` or `user` is set) instead of sending two values. A proxy that takes basic auth in `Authorization` can't
-be combined with `login()`, since the Frigate token goes in the same header.
+when `token` or `user` is set) instead of sending two values.
+
+A proxy that wants basic auth needs `Authorization` for itself. Send the Frigate token as a cookie instead:
+
+```ts
+const frigate = new FrigateClient('https://nvr.example.com', {
+  user: 'viewer',
+  password,
+  tokenTransport: 'cookie',
+  headers: { Authorization: 'Basic ' + btoa(`proxyuser:${proxyPassword}`) },
+});
+```
+
+In cookie mode a `Cookie` in `headers`, such as a proxy's session cookie, goes ahead of Frigate's. It can't carry
+Frigate's cookie itself, and an `Authorization: Bearer` there is refused, since Frigate would read it before the
+cookie.
 
 Players and image loaders fetch URLs from `clipURL`, `snapshotURL` and friends themselves. `requestHeaders()` gives
-them the same headers, token included. It's a copy, so take a fresh one after a login.
+them the same headers, token included. It's a copy, and a refresh the player gets back doesn't reach the client,
+so take fresh headers after `frigate.token` changes.
 
 ### Browsers
 
 In a browser page served from Frigate's own origin, set `credentials: 'include'`. Browsers don't let scripts read
-the login cookie, so the browser keeps the session instead of the client.
+the login cookie, so the browser keeps the session instead of the client. The browser sends Frigate's cookie and
+takes refreshed ones by itself, so leave `tokenTransport` at its default there.
 
 `proxy.secret` and anything in `headers` are readable by every script on the page, so keep them out of browser
 code. Browsers also drop headers they forbid, like `Cookie`, and custom headers on a cross-origin request need a

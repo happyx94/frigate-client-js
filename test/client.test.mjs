@@ -518,3 +518,185 @@ test('login() refuses when headers carry the proxy\'s own Authorization', async 
   assert.equal(calls.length, 0);
   assert.equal(c.requestHeaders().authorization, 'Basic topsecret');
 });
+
+// Cookie mode
+
+const refreshed = (token, name = 'frigate_token') =>
+  new Response('{}', {
+    status: 200,
+    headers: [
+      ['content-type', 'application/json'],
+      ['set-cookie', `${name}=${token}; HttpOnly; Max-Age=86400; Path=/; SameSite=lax`],
+    ],
+  });
+
+test('cookie mode sends the token as Frigate\'s cookie, not Authorization', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => ({}) });
+  const c = new FrigateClient('https://f:8971', { fetch, token: 'a.b.c', tokenTransport: 'cookie' });
+  await c.stats();
+  assert.equal(hdr(calls[0], 'cookie'), 'frigate_token=a.b.c');
+  assert.equal(hdr(calls[0], 'authorization'), null);
+  assert.deepEqual(c.requestHeaders(), { cookie: 'frigate_token=a.b.c' });
+  const named = new FrigateClient('https://f:8971', { fetch, token: 'a.b.c', tokenTransport: 'cookie', cookieName: 'nvr_jwt' });
+  assert.deepEqual(named.requestHeaders(), { cookie: 'nvr_jwt=a.b.c' });
+});
+
+test('cookie mode keeps the refreshed token Frigate sends back', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': (u, init, n) => (n === 1 ? refreshed('new.tok.en') : ({})) });
+  const c = new FrigateClient('https://f:8971', { fetch, token: 'old.tok.en', tokenTransport: 'cookie' });
+  await c.stats();
+  assert.equal(c.token, 'new.tok.en');
+  await c.stats();
+  assert.equal(hdr(calls[1], 'cookie'), 'frigate_token=new.tok.en');
+});
+
+test('refresh only counts the named cookie, a JWT value, and the current token', async () => {
+  const { fetch } = fake({
+    'GET /api/a': () => refreshed('proxy.cookie.value', 'other'),
+    'GET /api/b': () => refreshed('not-a-jwt'),
+    'GET /api/c': () => refreshed(''),
+  });
+  const c = new FrigateClient('https://f:8971', { fetch, token: 'a.b.c', tokenTransport: 'cookie' });
+  await c.getJSON('/a');
+  await c.getJSON('/b');
+  await c.getJSON('/c');
+  assert.equal(c.token, 'a.b.c');
+
+  // A slow call that sent an older token must not replace a newer one.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const slow = fake({
+    'GET /api/slow': async () => {
+      await gate;
+      return refreshed('stale.re.fresh');
+    },
+    'GET /api/fast': () => refreshed('newer.to.ken'),
+  });
+  const d = new FrigateClient('https://f:8971', { fetch: slow.fetch, token: 'a.b.c', tokenTransport: 'cookie' });
+  const p = d.getJSON('/slow');
+  await d.getJSON('/fast');
+  release();
+  await p;
+  assert.equal(d.token, 'newer.to.ken');
+});
+
+test('bearer mode ignores Set-Cookie on API calls', async () => {
+  const { fetch } = fake({ 'GET /api/stats': () => refreshed('new.tok.en') });
+  const c = new FrigateClient('https://f:8971', { fetch, token: 'old.tok.en' });
+  await c.stats();
+  assert.equal(c.token, 'old.tok.en');
+});
+
+test('cookie mode logs in and uses the cookie; a refresh on a 401 retry still counts', async () => {
+  let n = 0;
+  const { fetch, calls } = fake({
+    'POST /api/login': () => loginResponse('log.ged.in'),
+    'GET /api/stats': (u, init) => {
+      n++;
+      if (!new Headers(init.headers).get('cookie')) return new Response('', { status: 401 });
+      return n === 2 ? refreshed('re.fresh.ed') : {};
+    },
+  });
+  const c = new FrigateClient('https://f:8971', { fetch, user: 'u', password: 'p', tokenTransport: 'cookie' });
+  await c.stats();
+  assert.equal(calls[1].path, '/api/login');
+  assert.equal(hdr(calls[2], 'cookie'), 'frigate_token=log.ged.in');
+  assert.equal(c.token, 're.fresh.ed');
+});
+
+test('cookie mode frees Authorization for a proxy, login() included', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/login': () => loginResponse('log.ged.in'),
+    'GET /api/stats': () => ({}),
+  });
+  const c = new FrigateClient('https://nvr.example.com', {
+    fetch,
+    user: 'u',
+    password: 'p',
+    tokenTransport: 'cookie',
+    headers: { Authorization: 'Basic cHJveHk6cHc=' },
+  });
+  assert.equal(await c.login('u', 'p'), 'log.ged.in');
+  await c.stats();
+  for (const call of calls) assert.equal(hdr(call, 'authorization'), 'Basic cHJveHk6cHc=');
+  assert.equal(hdr(calls[0], 'cookie'), null);
+  assert.equal(hdr(calls[1], 'cookie'), 'frigate_token=log.ged.in');
+});
+
+test('a proxy cookie in headers goes ahead of Frigate\'s, but can\'t carry Frigate\'s', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => ({}) });
+  const c = new FrigateClient('https://f', { fetch, token: 'a.b.c', tokenTransport: 'cookie', headers: { Cookie: 'proxy_session=xyz' } });
+  await c.stats();
+  assert.equal(hdr(calls[0], 'cookie'), 'proxy_session=xyz; frigate_token=a.b.c');
+  assert.throws(
+    () => new FrigateClient('https://f', { fetch, tokenTransport: 'cookie', headers: { cookie: 'a=1; frigate_token=<redacted>' } }),
+    (e) => e instanceof TypeError && /frigate_token/.test(e.message) && !/zzz/.test(e.message),
+  );
+  // Without a token yet, only the proxy cookie goes out.
+  const noTok = new FrigateClient('https://f', { fetch, tokenTransport: 'cookie', headers: { Cookie: 'proxy_session=xyz' } });
+  assert.deepEqual(noTok.requestHeaders(), { cookie: 'proxy_session=xyz' });
+});
+
+test('cookie mode refuses bad options without echoing secrets', () => {
+  const f = async () => new Response('');
+  assert.throws(() => new FrigateClient('http://f', { fetch: f, tokenTransport: 'jwt' }), /tokenTransport/);
+  assert.throws(() => new FrigateClient('http://f', { fetch: f, tokenTransport: 'cookie', cookieName: 'bad name' }), /cookieName/);
+  assert.throws(
+    () => new FrigateClient('http://f', { fetch: f, tokenTransport: 'cookie', token: 'a.b;c' }),
+    (e) => /token has characters/.test(e.message) && !/a\.b;c/.test(e.message),
+  );
+  assert.throws(
+    () => new FrigateClient('http://f', { fetch: f, tokenTransport: 'cookie', user: 'u', headers: { Authorization: 'Bearer sneaky' } }),
+    (e) => /Bearer/.test(e.message) && !/sneaky/.test(e.message),
+  );
+  // Bearer mode still owns Authorization when it has its own auth.
+  assert.throws(() => new FrigateClient('http://f', { fetch: f, token: 'a.b.c', headers: { Authorization: 'Basic x' } }), /Authorization/);
+});
+
+test('cookie mode login skips the any-name JWT fallback', async () => {
+  const { fetch } = fake({ 'POST /api/login': () => loginResponse('a.b.c', 'nvr_jwt') });
+  const c = new FrigateClient('http://f', { fetch, tokenTransport: 'cookie' });
+  await assert.rejects(c.login('u', 'p'), /set cookieName/);
+  assert.equal(c.token, undefined);
+});
+
+test('cookie mode refresh through a combined Set-Cookie header', async () => {
+  const headers = {
+    get: (n) =>
+      n.toLowerCase() === 'set-cookie'
+        ? 'proxy=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, frigate_token=new.tok.en; HttpOnly; Path=/'
+        : n.toLowerCase() === 'content-type' ? 'application/json' : null,
+  };
+  const fetch = async () => ({ status: 200, ok: true, headers, body: null, text: async () => '{}', arrayBuffer: async () => new ArrayBuffer(0) });
+  const c = new FrigateClient('https://f', { fetch, token: 'old.tok.en', tokenTransport: 'cookie' });
+  await c.stats();
+  assert.equal(c.token, 'new.tok.en');
+});
+
+test('cookie mode: refresh on an error response still counts; a logout cookie is ignored', async () => {
+  const { fetch } = fake({
+    'GET /api/gone': () =>
+      new Response('{"detail":"Not Found"}', { status: 404, headers: { 'set-cookie': 'frigate_token=new.tok.en; Path=/' } }),
+    'GET /api/logout-ish': () =>
+      new Response('{}', { status: 200, headers: { 'set-cookie': 'frigate_token=""; Max-Age=0; Path=/' } }),
+  });
+  const c = new FrigateClient('https://f', { fetch, token: 'old.tok.en', tokenTransport: 'cookie' });
+  await assert.rejects(c.getJSON('/gone'), (e) => e.status === 404);
+  assert.equal(c.token, 'new.tok.en');
+  await c.getJSON('/logout-ish');
+  assert.equal(c.token, 'new.tok.en');
+});
+
+test('cookie mode login sends a proxy cookie but no Frigate token', async () => {
+  const { fetch, calls } = fake({ 'POST /api/login': () => loginResponse('log.ged.in') });
+  const c = new FrigateClient('https://f', { fetch, token: 'old.tok.en', tokenTransport: 'cookie', headers: { Cookie: 'proxy_session=xyz' } });
+  await c.login('u', 'p');
+  assert.equal(hdr(calls[0], 'cookie'), 'proxy_session=xyz');
+  assert.equal(c.token, 'log.ged.in');
+});
+
+test('cookie mode is refused with browser credentials', () => {
+  const f = async () => new Response('');
+  assert.throws(() => new FrigateClient('http://f', { fetch: f, tokenTransport: 'cookie', credentials: 'include' }), /browser/);
+  assert.doesNotThrow(() => new FrigateClient('http://f', { fetch: f, tokenTransport: 'cookie', credentials: 'omit' }));
+});

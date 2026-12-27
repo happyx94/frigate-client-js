@@ -6,6 +6,7 @@ import {
   zonesEntered,
   isNotFound,
   isKnownSeverity,
+  type TokenTransport,
   type Event,
   type ReviewSegment,
   type FrigateMessage,
@@ -51,3 +52,11 @@ try {
   if (isNotFound(e)) console.log('gone');
 }
 void [end, rs, jpg, ab, ws];
+
+// Cookie mode is typed; anything else isn't.
+const mode: TokenTransport = 'cookie';
+const cookieClient = new FrigateClient('https://nvr.example.com:8971', { fetch, token: 'a.b.c', tokenTransport: mode });
+const cookieHeaders: Record<string, string> = cookieClient.requestHeaders();
+void cookieHeaders;
+// @ts-expect-error not a token transport
+new FrigateClient('https://nvr.example.com:8971', { fetch, tokenTransport: 'jwt' });

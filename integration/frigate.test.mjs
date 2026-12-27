@@ -6,6 +6,7 @@ import { FrigateClient, isNotFound, inProgress } from 'frigate-client';
 
 const url = process.env.FRIGATE_URL;
 const authURL = process.env.FRIGATE_AUTH_URL;
+const proxySecret = process.env.FRIGATE_PROXY_SECRET;
 const skip = url ? false : 'FRIGATE_URL not set';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -100,13 +101,49 @@ test('recordings', { skip }, async () => {
 test('auth port: 401, login on demand, token reuse', { skip: authURL ? false : 'FRIGATE_AUTH_URL not set' }, async () => {
   const user = process.env.FRIGATE_USER;
   const password = process.env.FRIGATE_PASSWORD;
-  await assert.rejects(new FrigateClient(authURL).stats(), (e) => e.status === 401);
-  const c = new FrigateClient(authURL, { user, password });
+  const proxy = proxySecret ? { secret: proxySecret } : undefined;
+  await assert.rejects(new FrigateClient(authURL, { proxy }).stats(), (e) => e.status === 401);
+  const c = new FrigateClient(authURL, { user, password, proxy });
   const [a, b] = await Promise.all([c.cameraNames(), c.version()]);
   assert.deepEqual(a, ['test_cam']);
   assert.match(b, /^\d+\.\d+/);
   assert.ok(c.token);
-  const again = new FrigateClient(authURL, { token: c.token });
+  const again = new FrigateClient(authURL, { token: c.token, proxy });
   assert.deepEqual(await again.cameraNames(), ['test_cam']);
   await assert.rejects(new FrigateClient(authURL).login(user, 'wrong-password-123'), (e) => e.status === 401);
+});
+
+test('proxy secret and a cookie session that refreshes', { skip: authURL && proxySecret ? false : 'FRIGATE_AUTH_URL or FRIGATE_PROXY_SECRET not set' }, async () => {
+  const user = process.env.FRIGATE_USER;
+  const password = process.env.FRIGATE_PASSWORD;
+  const proxy = { secret: proxySecret };
+
+  // Login itself doesn't check the proxy secret.
+  const token = await new FrigateClient(authURL).login(user, password);
+  assert.ok(token);
+
+  // Without the secret, or with a wrong one, a valid token is turned away.
+  await assert.rejects(new FrigateClient(authURL, { token }).cameraNames(), (e) => e.status === 401);
+  await assert.rejects(new FrigateClient(authURL, { token, proxy: { secret: 'not-the-secret' } }).cameraNames(), (e) => e.status === 401);
+
+  // Same token as a cookie: Frigate refreshes it and the client keeps the new one.
+  const c = new FrigateClient(authURL, { token, proxy, tokenTransport: 'cookie' });
+  await sleep(1100); // a new token needs a later iat
+  assert.deepEqual(await c.cameraNames(), ['test_cam']);
+  assert.ok(c.token);
+  assert.notEqual(c.token, token);
+  assert.deepEqual(await new FrigateClient(authURL, { token: c.token, proxy }).cameraNames(), ['test_cam']);
+  assert.equal(c.requestHeaders()['x-proxy-secret'], proxySecret);
+
+  // A cookie client that logs in on demand, with Authorization left to a proxy.
+  const d = new FrigateClient(authURL, {
+    user,
+    password,
+    proxy,
+    tokenTransport: 'cookie',
+    headers: { Authorization: 'Basic ' + btoa('proxy:unused') },
+  });
+  assert.equal(d.token, undefined);
+  assert.deepEqual(await d.cameraNames(), ['test_cam']);
+  assert.ok(d.token, 'logged in on the first 401');
 });
