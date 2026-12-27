@@ -5,6 +5,8 @@ import {
   becameAlert,
   zonesEntered,
   isNotFound,
+  TooLargeError,
+  DEFAULT_MAX_RESPONSE_SIZE,
   isKnownSeverity,
   type TokenTransport,
   type Event,
@@ -50,7 +52,11 @@ try {
   await c.event('x');
 } catch (e) {
   if (isNotFound(e)) console.log('gone');
+  if (e instanceof TooLargeError) console.log(e.context, e.limit);
 }
+const capped = new FrigateClient('http://f', { maxResponseSize: DEFAULT_MAX_RESPONSE_SIZE * 2 });
+const uncapped = new FrigateClient('http://f', { maxResponseSize: null });
+void [capped, uncapped];
 void [end, rs, jpg, ab, ws];
 
 // Cookie mode is typed; anything else isn't.

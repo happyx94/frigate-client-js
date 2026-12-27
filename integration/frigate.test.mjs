@@ -2,7 +2,7 @@
 // FRIGATE_URL is the unauthenticated port (5000), FRIGATE_AUTH_URL the authenticated one (8971).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FrigateClient, isNotFound, inProgress } from 'frigate-client';
+import { FrigateClient, TooLargeError, isNotFound, inProgress } from 'frigate-client';
 
 const url = process.env.FRIGATE_URL;
 const authURL = process.env.FRIGATE_AUTH_URL;
@@ -39,6 +39,11 @@ test('system endpoints', { skip }, async () => {
   const jpg = await until(() => c.latestFrame('test_cam', { height: 180 }));
   assert.equal(jpg[0], 0xff);
   assert.equal(jpg[1], 0xd8);
+
+  // A 1 KiB cap trips on the same frame and on the config.
+  const small = new FrigateClient(url, { maxResponseSize: 1024 });
+  await assert.rejects(small.latestFrame('test_cam'), TooLargeError);
+  await assert.rejects(small.config(), TooLargeError);
 });
 
 test('manual event lifecycle', { skip }, async () => {

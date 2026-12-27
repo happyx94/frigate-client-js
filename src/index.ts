@@ -1,8 +1,10 @@
 export {
   FrigateClient,
   FrigateError,
+  TooLargeError,
   isNotFound,
   DEFAULT_COOKIE_NAME,
+  DEFAULT_MAX_RESPONSE_SIZE,
   type ClientOptions,
   type ProxyAuth,
   type TokenTransport,

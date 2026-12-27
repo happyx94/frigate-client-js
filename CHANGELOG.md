@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1
+
+Added:
+
+- `maxResponseSize` caps how much a call reads into memory: JSON answers, snapshots, thumbnails, the latest frame
+  and the version. The default is 64 MiB (`DEFAULT_MAX_RESPONSE_SIZE`), checked against `Content-Length` first and
+  then while reading the stream. Going over throws the new `TooLargeError` and cancels the body. `null` or
+  `Infinity` turns the cap off, and 0, negative or non-integer values throw. Clips and `request()` hand back the response and are not capped.
+
+Changed:
+
+- Bodies used to be read with no limit. If you read something bigger than 64 MiB through `getJSON`, raise
+  `maxResponseSize`.
+- With a custom fetch whose responses have no stream `body`, the body is read whole and checked after.
+- Docs: review marks are per user, and can take a few seconds to show up in `reviews()` since Frigate queues its
+  database writes.
+
+CI:
+
+- The real-Frigate run also checks the cap against the latest frame and the config.
+
 ## 0.3.0
 
 Added:

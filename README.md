@@ -197,6 +197,10 @@ at `/ws`, pass each frame to `decodeWS`.
   `[x1, y1, x2, y2]`. That is how Frigate sends them.
 - `severity` is typed as `'alert' | 'detection'` plus any other string, so a value a newer Frigate adds comes
   through as sent. `isKnownSeverity` checks for the two this version knows.
+- Calls that read a whole body (JSON, snapshots, thumbnails, the latest frame, the version) stop at 64 MiB by
+  default and throw a `TooLargeError`. Change it with `maxResponseSize`; clips and `request()` are not capped.
+- Review marks are per user. Frigate queues its database writes, so a mark can take a few seconds to show up in
+  `reviews()`.
 - Field names stay snake_case as on the wire, so the types also fit responses you fetch with `getJSON`.
 - `Event` is also exported as `FrigateEvent`, for code that also uses the DOM `Event` type.
 - Array filters are sent comma separated, as Frigate expects, so camera and label names can't contain commas.

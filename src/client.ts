@@ -1,6 +1,9 @@
 import { normalizeEvent, normalizeReview, toTimestamp } from './decode.js';
 import type { Event, Recording, ReviewSegment, Severity, Stats } from './types.js';
 
+/** How much a call reads into memory by default: 64 MiB. See `ClientOptions.maxResponseSize`. */
+export const DEFAULT_MAX_RESPONSE_SIZE = 64 * 1024 * 1024;
+
 /** The JWT cookie Frigate sets on login unless `auth.cookie_name` says otherwise. */
 export const DEFAULT_COOKIE_NAME = 'frigate_token';
 
@@ -82,6 +85,14 @@ export interface ClientOptions {
    * login cookie is used, since browsers do not let scripts read it.
    */
   credentials?: 'include' | 'same-origin' | 'omit';
+  /**
+   * The most a call reads into memory, in bytes: JSON answers, snapshots, thumbnails, the latest frame
+   * and the version. A bigger body throws a `TooLargeError` instead of filling memory, for example
+   * when the base URL points at the wrong server. Checked against `Content-Length` first, then while
+   * reading. Defaults to `DEFAULT_MAX_RESPONSE_SIZE` (64 MiB); `null` or `Infinity` turns the cap off.
+   * Clips and `request()` hand back the response, so the cap doesn't apply to them.
+   */
+  maxResponseSize?: number | null;
 }
 
 /** How the client sends its token. See `ClientOptions.tokenTransport`. */
@@ -130,6 +141,20 @@ export class FrigateError extends Error {
     this.name = 'FrigateError';
     this.status = status;
     this.body = body;
+  }
+}
+
+/** Thrown when a response body is bigger than `ClientOptions.maxResponseSize`. */
+export class TooLargeError extends Error {
+  /** Method and path of the call, such as `"GET /config"`. */
+  readonly context: string;
+  /** The cap that was hit, in bytes. */
+  readonly limit: number;
+  constructor(context: string, limit: number) {
+    super(`frigate: ${context}: response is larger than ${limit} bytes`);
+    this.name = 'TooLargeError';
+    this.context = context;
+    this.limit = limit;
   }
 }
 
@@ -333,6 +358,89 @@ const COOKIE_VALUE = /^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+$/;
 // A JWT is three base64url parts.
 const looksLikeJWT = (v: string): boolean => /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/.test(v);
 
+// The parts of a ReadableStream the cap needs, so the package builds without DOM or Node types.
+interface ByteReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel(reason?: unknown): Promise<void>;
+}
+interface ByteStream {
+  getReader(): ByteReader;
+  cancel?(reason?: unknown): Promise<void>;
+}
+const isByteStream = (b: unknown): b is ByteStream =>
+  typeof b === 'object' && b !== null && typeof (b as { getReader?: unknown }).getReader === 'function';
+
+type Decoder = new () => { decode(b: Uint8Array): string };
+const utf8 = (b: Uint8Array): string =>
+  new (globalThis as unknown as { TextDecoder: Decoder }).TextDecoder().decode(b);
+
+/** The UTF-8 size of a string, in bytes. */
+function utf8Length(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
+
+/**
+ * Reads a 2xx body into memory, stopping once it passes limit. A response without a stream body
+ * (some custom fetch functions) is read whole with `arrayBuffer()` or `text()` and checked after.
+ */
+async function readCapped(res: ResponseLike, limit: number, context: string, as: 'bytes'): Promise<Uint8Array>;
+async function readCapped(res: ResponseLike, limit: number, context: string, as: 'text'): Promise<string>;
+async function readCapped(res: ResponseLike, limit: number, context: string, as: 'bytes' | 'text'): Promise<Uint8Array | string> {
+  const body = res.body;
+  if (limit !== Infinity) {
+    const cl = res.headers.get('content-length')?.trim();
+    if (cl && /^\d+$/.test(cl) && Number(cl) > limit) {
+      if (isByteStream(body)) await body.cancel?.().catch(() => {});
+      else (body as { destroy?: () => void } | null | undefined)?.destroy?.();
+      throw new TooLargeError(context, limit);
+    }
+  }
+  if (limit === Infinity) return as === 'text' ? res.text() : new Uint8Array(await res.arrayBuffer());
+  if (!isByteStream(body)) {
+    const v = as === 'text' ? await res.text() : new Uint8Array(await res.arrayBuffer());
+    if ((typeof v === 'string' ? utf8Length(v) : v.byteLength) > limit) throw new TooLargeError(context, limit);
+    return v;
+  }
+  const bytes = await readStream(body, limit, context);
+  return as === 'text' ? utf8(bytes) : bytes;
+}
+
+async function readStream(body: ByteStream, limit: number, context: string): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    n += value.byteLength;
+    if (n > limit) {
+      await reader.cancel().catch(() => {});
+      throw new TooLargeError(context, limit);
+    }
+    chunks.push(value);
+  }
+  const only = chunks.length === 1 ? chunks[0] : undefined;
+  if (only && only.byteOffset === 0 && only.byteLength === only.buffer.byteLength) return only;
+  const out = new Uint8Array(n);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
 async function readLimited(res: ResponseLike): Promise<string> {
   try {
     const t = await res.text();
@@ -424,6 +532,7 @@ export class FrigateClient {
   readonly #cookieMode: boolean;
   readonly #headers: Record<string, string>;
   readonly #credentials: FetchInit['credentials'];
+  readonly #maxBody: number;
   #token: string | undefined;
   #login: Promise<void> | undefined;
 
@@ -469,6 +578,11 @@ export class FrigateClient {
       this.#cookieName,
     );
     this.#credentials = options.credentials;
+    const max = options.maxResponseSize === undefined ? DEFAULT_MAX_RESPONSE_SIZE : options.maxResponseSize;
+    if (max !== null && max !== Infinity && !(Number.isSafeInteger(max) && max > 0)) {
+      throw new TypeError('frigate: maxResponseSize must be a positive whole number of bytes, Infinity or null');
+    }
+    this.#maxBody = max ?? Infinity;
   }
 
   /** The current JWT, if any. */
@@ -578,7 +692,8 @@ export class FrigateClient {
 
   /**
    * Sends a request to any API path and returns the response when the status is 2xx. `body`, when
-   * set, is sent as JSON. Non-2xx responses throw a FrigateError.
+   * set, is sent as JSON. Non-2xx responses throw a FrigateError. The body is left for you to read,
+   * so `maxResponseSize` doesn't apply.
    */
   async request(
     method: string,
@@ -608,14 +723,17 @@ export class FrigateClient {
     }
   }
 
-  /** Fetches an API path and parses the JSON body. Use it for endpoints this package does not wrap. */
+  /**
+   * Fetches an API path and parses the JSON body. Use it for endpoints this package does not wrap.
+   * Reads at most `maxResponseSize` bytes; a bigger body throws a `TooLargeError`.
+   */
   async getJSON<T = unknown>(path: string, query?: Query, opts: CallOptions = {}): Promise<T> {
     return this.#json<T>('GET', path, query, undefined, opts);
   }
 
   async #json<T>(method: string, path: string, query: Query | undefined, body: unknown, opts: CallOptions): Promise<T> {
     const res = await this.request(method, path, { query, body, signal: opts.signal });
-    const text = await res.text();
+    const text = await readCapped(res, this.#maxBody, `${method} ${path}`, 'text');
     try {
       return JSON.parse(text) as T;
     } catch (err) {
@@ -633,7 +751,7 @@ export class FrigateClient {
 
   async #bytes(path: string, query: Query | undefined, opts: CallOptions): Promise<Uint8Array> {
     const res = await this.request('GET', path, { query, signal: opts.signal });
-    return new Uint8Array(await res.arrayBuffer());
+    return readCapped(res, this.#maxBody, `GET ${path}`, 'bytes');
   }
 
   // System
@@ -641,7 +759,7 @@ export class FrigateClient {
   /** The Frigate version string, such as `"0.18.4-e078001"`. */
   async version(opts: CallOptions = {}): Promise<string> {
     const res = await this.request('GET', '/version', { signal: opts.signal });
-    let s = (await res.text()).trim();
+    let s = (await readCapped(res, this.#maxBody, 'GET /version', 'text')).trim();
     if (s.startsWith('"')) {
       try {
         const j: unknown = JSON.parse(s);
@@ -774,12 +892,15 @@ export class FrigateClient {
     return normalizeReview(await this.getJSON(`/review/event/${enc(eventId)}`, undefined, opts));
   }
 
-  /** Marks review items as reviewed for the logged-in user. */
+  /**
+   * Marks review items as reviewed for the current user. Marks are per user. Frigate queues its
+   * database writes, so a mark can take a few seconds to show up in `reviews()`.
+   */
   async markReviewed(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
     await this.#markReviewed(ids, true, opts);
   }
 
-  /** Clears the reviewed mark for the logged-in user. */
+  /** Clears the reviewed mark for the current user. */
   async markUnreviewed(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
     await this.#markReviewed(ids, false, opts);
   }
