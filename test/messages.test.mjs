@@ -12,6 +12,7 @@ import {
   toTimestamp,
   toScoredName,
   DEFAULT_TOPIC_PREFIX,
+  isKnownSeverity,
 } from 'frigate-client';
 
 const fixture = (n) => readFileSync(new URL(`./fixtures/${n}`, import.meta.url));
@@ -158,4 +159,14 @@ test('decoders never throw anything but Error subclasses on junk', () => {
       }
     }
   }
+});
+
+test('a review severity this version does not know decodes as sent', () => {
+  const msg = JSON.parse(fixture('mqtt_reviews.json').toString());
+  msg.type = 'update';
+  msg.after.severity = 'critical';
+  const { message: rv } = decodeMQTT('frigate', 'frigate/reviews', JSON.stringify(msg));
+  assert.equal(rv.after.severity, 'critical');
+  assert.equal(isKnownSeverity(rv.after.severity), false);
+  assert.equal(isKnownSeverity(rv.before.severity), true);
 });

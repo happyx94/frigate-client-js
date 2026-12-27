@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { FrigateClient, FrigateError, isNotFound, durationMs, inProgress } from 'frigate-client';
+import { FrigateClient, FrigateError, isNotFound, durationMs, inProgress, isKnownSeverity, KNOWN_SEVERITIES } from 'frigate-client';
 
 const fixture = (n) => readFileSync(new URL(`./fixtures/${n}`, import.meta.url), 'utf8');
 
@@ -371,4 +371,150 @@ test('uses the global fetch by default', async () => {
 test('bad JSON from the server is a FrigateError', async () => {
   const { fetch } = fake({ 'GET /api/stats': () => new Response('not json') });
   await assert.rejects(new FrigateClient('http://f', { fetch }).stats(), (e) => e instanceof FrigateError && /decode GET \/stats/.test(e.message));
+});
+
+const hdr = (call, name) => new Headers(call.init.headers).get(name);
+
+test('proxy and extra headers go on every request, the login included', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/login': () => new Response('', { status: 200, headers: { 'set-cookie': 'frigate_token=a.b.c; Path=/' } }),
+    'GET /api/stats': (u, init, n) => (n === 1 ? new Response('', { status: 401 }) : {}),
+  });
+  const c = new FrigateClient('https://nvr.example:8971', {
+    fetch,
+    user: 'viewer',
+    password: 'pw',
+    proxy: { secret: 'sec', user: { name: 'Remote-User', value: 'bot' }, role: { name: 'Remote-Groups', value: 'viewer' } },
+    headers: { 'CF-Access-Client-Id': 'id', 'CF-Access-Client-Secret': 'cs' },
+  });
+  await c.stats();
+  assert.deepEqual(calls.map((x) => `${x.init.method} ${x.path}`), ['GET /api/stats', 'POST /api/login', 'GET /api/stats']);
+  for (const call of calls) {
+    assert.equal(hdr(call, 'x-proxy-secret'), 'sec');
+    assert.equal(hdr(call, 'remote-user'), 'bot');
+    assert.equal(hdr(call, 'remote-groups'), 'viewer');
+    assert.equal(hdr(call, 'cf-access-client-id'), 'id');
+    assert.equal(hdr(call, 'cf-access-client-secret'), 'cs');
+  }
+  assert.equal(hdr(calls[2], 'authorization'), 'Bearer a.b.c');
+  assert.deepEqual(c.requestHeaders(), {
+    'x-proxy-secret': 'sec',
+    'remote-user': 'bot',
+    'remote-groups': 'viewer',
+    'cf-access-client-id': 'id',
+    'cf-access-client-secret': 'cs',
+    authorization: 'Bearer a.b.c',
+  });
+  // a copy, not the client's own object
+  c.requestHeaders()['x-proxy-secret'] = 'changed';
+  assert.equal(c.requestHeaders()['x-proxy-secret'], 'sec');
+});
+
+test('extra header names are case-insensitive and never merge with the client\'s own', async () => {
+  const { fetch, calls } = fake({ 'POST /api/events/e1/retain': () => ({ success: true }) });
+  // No token or user, so a proxy in front of Frigate may use Authorization for itself.
+  const c = new FrigateClient('http://f', { fetch, headers: { Authorization: 'Basic eDp5' } });
+  await c.retainEvent('e1');
+  const sent = calls[0].init.headers;
+  assert.equal(Object.keys(sent).filter((k) => k.toLowerCase() === 'authorization').length, 1);
+  assert.equal(hdr(calls[0], 'authorization'), 'Basic eDp5');
+  assert.equal(hdr(calls[0], 'x-csrf-token'), '1');
+});
+
+test('bad proxy or extra headers are refused without echoing values', () => {
+  const f = async () => new Response('');
+  const bad = [
+    [{ headers: { 'Content-Type': 'text/plain' } }, /Content-Type is set by the client/],
+    [{ headers: { host: 'x' } }, /host is set by the client/],
+    [{ headers: { 'X-CSRF-Token': '0' } }, /set by the client/],
+    [{ token: 't', headers: { Authorization: 'Basic topsecret' } }, /Authorization is set by the client/],
+    [{ user: 'u', password: 'p', headers: { authorization: 'Basic topsecret' } }, /set by the client/],
+    [{ headers: { 'X-A': 'topsecret', 'x-a': 'topsecret' } }, /given twice/],
+    [{ proxy: { secret: 'topsecret' }, headers: { 'X-Proxy-Secret': 'topsecret' } }, /given twice/],
+    [{ headers: { 'X-A': 'top\r\nsecret' } }, /line break/],
+    [{ headers: { 'X-A': 'top\rsecret' } }, /line break/],
+    [{ headers: { 'X-A': 'top\0secret' } }, /line break/],
+    [{ headers: { 'X-A': 'topsecret\u20ac' } }, /outside Latin-1/],
+    [{ headers: { 'X-A': 42 } }, /needs a string value/],
+    [{ headers: { Connection: 'close' } }, /set by the client/],
+    [{ headers: { 'Transfer-Encoding': 'chunked' } }, /set by the client/],
+    [{ headers: 'topsecret' }, /must be an object/],
+    [{ headers: [['X-A']] }, /\[name, value\] pairs/],
+    [{ headers: { 'bad name': 'v' } }, /not a valid header name/],
+    [{ proxy: { secret: '' } }, /X-Proxy-Secret is empty/],
+    [{ proxy: { secret: '  ' } }, /X-Proxy-Secret is empty/],
+    [{ proxy: { user: { name: 'Remote-User' } } }, /proxy user header needs a name and a value/],
+    [{ proxy: { user: { name: 'Remote-User', value: '' } } }, /Remote-User is empty/],
+    [{ proxy: { role: null } }, /proxy role header needs a name and a value/],
+  ];
+  for (const [opts, re] of bad) {
+    assert.throws(() => new FrigateClient('http://f', { fetch: f, ...opts }), (e) => {
+      assert.ok(e instanceof TypeError);
+      assert.match(e.message, re);
+      assert.doesNotMatch(e.message, /topsecret/);
+      return true;
+    });
+  }
+});
+
+test('requestHeaders without auth or extras is empty', () => {
+  const c = new FrigateClient('http://f', { fetch: async () => new Response('') });
+  assert.deepEqual(c.requestHeaders(), {});
+});
+
+test('unknown severity values come through as sent', async () => {
+  const { fetch, calls } = fake({
+    'GET /api/review': () => [
+      { id: 'r1', camera: 'c', start_time: 1, end_time: 2, severity: 'critical', data: { max_severity: 'critical' } },
+      { id: 'r2', camera: 'c', start_time: 1, end_time: 2, severity: 'alert', data: {} },
+    ],
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  const rs = await c.reviews({ severity: 'critical' });
+  assert.equal(calls[0].query.severity, 'critical');
+  assert.equal(rs[0].severity, 'critical');
+  assert.equal(rs[0].data.max_severity, 'critical');
+  assert.equal(isKnownSeverity(rs[0].severity), false);
+  assert.equal(isKnownSeverity(rs[1].severity), true);
+  assert.equal(isKnownSeverity(undefined), false);
+  assert.deepEqual([...KNOWN_SEVERITIES], ['alert', 'detection']);
+  assert.ok(Object.isFrozen(KNOWN_SEVERITIES));
+});
+
+test('headers named like Object.prototype members are plain headers', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => ({}) });
+  const c = new FrigateClient('http://f', { fetch, headers: { constructor: 'a', toString: 'b', ['__proto__']: 'c' } });
+  await c.stats();
+  assert.equal(hdr(calls[0], 'constructor'), 'a');
+  assert.equal(hdr(calls[0], 'tostring'), 'b');
+  const rh = c.requestHeaders();
+  assert.equal(Object.getPrototypeOf(rh), Object.prototype);
+  assert.deepEqual(Object.keys(rh).sort(), ['__proto__', 'constructor', 'tostring']);
+});
+
+test('a Headers object or a list of pairs works as headers, values trimmed', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => ({}) });
+  const fromHeaders = new FrigateClient('http://f', { fetch, headers: new Headers({ 'X-A': 'one', 'X-B': 'two' }) });
+  const fromList = new FrigateClient('http://f', { fetch, headers: [['X-A', ' one '], ['X-B', 'two']] });
+  assert.deepEqual(fromHeaders.requestHeaders(), { 'x-a': 'one', 'x-b': 'two' });
+  assert.deepEqual(fromList.requestHeaders(), { 'x-a': 'one', 'x-b': 'two' });
+  await fromList.stats();
+  assert.equal(hdr(calls[0], 'x-a'), 'one');
+});
+
+test('a token-only client sends the proxy secret without logging in', async () => {
+  const { fetch, calls } = fake({ 'GET /api/stats': () => ({}) });
+  const c = new FrigateClient('https://nvr:8971', { fetch, token: 't.o.k', proxy: { secret: 'sec' } });
+  await c.stats();
+  assert.equal(calls.length, 1);
+  assert.equal(hdr(calls[0], 'x-proxy-secret'), 'sec');
+  assert.equal(hdr(calls[0], 'authorization'), 'Bearer t.o.k');
+});
+
+test('login() refuses when headers carry the proxy\'s own Authorization', async () => {
+  const { fetch, calls } = fake({ 'POST /api/login': () => new Response('', { status: 200, headers: { 'set-cookie': 'frigate_token=a.b.c' } }) });
+  const c = new FrigateClient('http://f', { fetch, headers: { Authorization: 'Basic topsecret' } });
+  await assert.rejects(c.login('u', 'p'), (e) => e instanceof TypeError && /Authorization/.test(e.message) && !/topsecret/.test(e.message));
+  assert.equal(calls.length, 0);
+  assert.equal(c.requestHeaders().authorization, 'Basic topsecret');
 });

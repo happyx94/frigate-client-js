@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.0
+
+Breaking:
+
+- Node 18 is end of life and no longer tested. `engines` now says Node 20 or newer.
+- `headers` is checked in the constructor, which throws a TypeError for a name that repeats (names are now
+  case-insensitive), a value with a line break or a character outside Latin-1, a non-string value, or a name the
+  client or fetch sets itself (`Host`, `Content-Type`, `Content-Length`, `X-CSRF-Token`, `Connection`,
+  `Keep-Alive`, `Transfer-Encoding`, `Upgrade`, and `Authorization` when `token` or `user` is set). Before, some of
+  these went out as two values joined together or failed later inside fetch.
+- With `Authorization` in `headers` and no `user` or `token`, `login()` now throws instead of replacing the proxy's
+  header with the Frigate token.
+- `Severity` is now `'alert' | 'detection'` or any other string, so a severity from a newer Frigate fits the type.
+  Values were always passed through as sent. An exhaustive `switch` needs a `default`, and a typo like
+  `'alrt'` in `reviews({ severity })` no longer fails to compile. `max_severity` uses the same type.
+
+Added:
+
+- `proxy` option for Frigate's proxy auth headers: `secret` (sent as `X-Proxy-Secret`, for `proxy.auth_secret`) and
+  optional user and role headers from `proxy.header_map`.
+- `headers` also takes a Headers object or a list of `[name, value]` pairs. Values are trimmed, as fetch does.
+- `requestHeaders()` returns the headers an authenticated request carries, for players and image loaders that fetch
+  the URLs from `url`, `clipURL` and friends themselves.
+- `isKnownSeverity` and `KNOWN_SEVERITIES`.
+
+There is no `v0.1.0` tag in this repo. 0.1.0 was published to npm by hand before the tag based release workflow
+was in use, and 0.1.1 was the first tagged release.
+
 ## 0.1.1
 
 - `recordings` now always sends `after` and `before` (last hour by default). Frigate fixes its own defaults when the

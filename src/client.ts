@@ -50,13 +50,45 @@ export interface ClientOptions {
   password?: string;
   /** Set this if `auth.cookie_name` is changed in your Frigate config. */
   cookieName?: string;
-  /** Extra headers on every request, for example for a reverse proxy. */
+  /**
+   * Frigate's proxy auth headers, sent on every request, the login included. Use it when the Frigate
+   * config sets `proxy.auth_secret`, or to send the user and role headers from `proxy.header_map`.
+   */
+  proxy?: ProxyAuth;
+  /**
+   * Extra headers on every request, the login included, such as a service token for a proxy in front
+   * of Frigate. A Headers object or a list of pairs also works. Names are case-insensitive and can't
+   * repeat. They can't replace `Host`, `Content-Type`, `Content-Length`, `X-CSRF-Token` or the
+   * connection headers, nor `Authorization` when `token` or `user` is set, since the client sends
+   * those itself. An `Authorization` here also means `login()` can't be used.
+   */
   headers?: Record<string, string>;
   /**
    * Passed to fetch. In a browser on the Frigate origin, use `"include"` or `"same-origin"` so the
    * login cookie is used, since browsers do not let scripts read it.
    */
   credentials?: 'include' | 'same-origin' | 'omit';
+}
+
+/** One header, named as in the Frigate config. */
+export interface HeaderPair {
+  name: string;
+  value: string;
+}
+
+/**
+ * Frigate's proxy auth headers (the `proxy:` section of its config).
+ *
+ * Frigate trusts the user and role headers as sent, so only send them where nothing else can reach
+ * Frigate, and keep the secret set.
+ */
+export interface ProxyAuth {
+  /** Sent as `X-Proxy-Secret`. Has to match `proxy.auth_secret`. */
+  secret?: string;
+  /** The user header, named as in `proxy.header_map.user`. */
+  user?: HeaderPair;
+  /** The role header, named as in `proxy.header_map.role`. Several roles go in one value, split by `proxy.separator`. */
+  role?: HeaderPair;
 }
 
 /** Per call options. */
@@ -192,6 +224,72 @@ function encodeQuery(q: Query | undefined): string {
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+// Headers the client or fetch itself controls.
+const ALWAYS_RESERVED = new Set([
+  'host',
+  'content-type',
+  'content-length',
+  'x-csrf-token',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+function headerPairs(extra: unknown): [string, unknown][] {
+  if (extra === undefined || extra === null) return [];
+  if (typeof extra !== 'object') throw new TypeError('frigate: headers must be an object of name: value pairs');
+  const it = (extra as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+  if (typeof it === 'function') {
+    // A Headers object or an array of [name, value] pairs.
+    const out: [string, unknown][] = [];
+    for (const pair of extra as Iterable<unknown>) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') {
+        throw new TypeError('frigate: headers given as a list need [name, value] pairs');
+      }
+      out.push([pair[0], pair[1]]);
+    }
+    return out;
+  }
+  return Object.entries(extra as Record<string, unknown>);
+}
+
+// Proxy headers first, then the extra ones, all lowercase and trimmed the way fetch trims them.
+// Errors name the header but never repeat its value, which may be a secret.
+function buildHeaders(proxy: ProxyAuth | undefined, extra: unknown, ownAuth: boolean): Record<string, string> {
+  const pairs: [string, unknown, boolean][] = [];
+  if (proxy) {
+    if (proxy.secret !== undefined) pairs.push(['X-Proxy-Secret', proxy.secret, true]);
+    for (const [what, h] of [['user', proxy.user], ['role', proxy.role]] as const) {
+      if (h === undefined) continue;
+      if (!h || typeof h.name !== 'string' || typeof h.value !== 'string') {
+        throw new TypeError(`frigate: proxy ${what} header needs a name and a value`);
+      }
+      pairs.push([h.name, h.value, true]);
+    }
+  }
+  for (const [k, v] of headerPairs(extra)) pairs.push([k, v, false]);
+  const out: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const [name, raw, fromProxy] of pairs) {
+    if (!HEADER_NAME.test(name)) throw new TypeError(`frigate: ${JSON.stringify(name)} is not a valid header name`);
+    const key = name.toLowerCase();
+    if (typeof raw !== 'string') throw new TypeError(`frigate: header ${name} needs a string value`);
+    const value = raw.trim();
+    // fetch only takes Latin-1 header values without line breaks or NUL.
+    if (/[\r\n\0]|[^\x00-\xff]/.test(value)) {
+      throw new TypeError(`frigate: header ${name} has a line break or a character outside Latin-1`);
+    }
+    if (fromProxy && value === '') throw new TypeError(`frigate: proxy header ${name} is empty`);
+    if (ALWAYS_RESERVED.has(key) || (ownAuth && key === 'authorization')) {
+      throw new TypeError(`frigate: header ${name} is set by the client and can't be replaced`);
+    }
+    if (Object.prototype.hasOwnProperty.call(out, key)) throw new TypeError(`frigate: header ${name} is given twice`);
+    out[key] = value;
+  }
+  return out;
+}
+
 async function readLimited(res: ResponseLike): Promise<string> {
   try {
     const t = await res.text();
@@ -304,13 +402,23 @@ export class FrigateClient {
     this.#user = options.user || undefined;
     this.#password = options.password;
     this.#cookieName = options.cookieName || DEFAULT_COOKIE_NAME;
-    this.#headers = { ...(options.headers ?? {}) };
+    this.#headers = buildHeaders(options.proxy, options.headers, Boolean(this.#token || this.#user));
     this.#credentials = options.credentials;
   }
 
   /** The current JWT, if any. */
   get token(): string | undefined {
     return this.#token;
+  }
+
+  /**
+   * The headers an authenticated GET would carry right now: proxy and extra headers plus
+   * `Authorization` when there is a token. For players and image loaders that fetch the URLs from
+   * `url`, `clipURL` and friends themselves. The token in them is a copy, so take fresh headers
+   * after a login.
+   */
+  requestHeaders(): Record<string, string> {
+    return this.#baseHeaders(false, true, false);
   }
 
   /**
@@ -327,6 +435,10 @@ export class FrigateClient {
    * the browser keeps the session (set `credentials`).
    */
   async login(user: string, password: string, opts: CallOptions = {}): Promise<string | undefined> {
+    if (!this.#user && !this.#token && 'authorization' in this.#headers) {
+      // The token would replace the proxy's own Authorization on every later request.
+      throw new TypeError('frigate: headers set Authorization, so a Frigate token has nowhere to go; drop it or log in through the proxy another way');
+    }
     const res = await this.#fetch(this.url('/login'), {
       method: 'POST',
       headers: this.#baseHeaders(true, false),

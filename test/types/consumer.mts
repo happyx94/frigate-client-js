@@ -5,6 +5,7 @@ import {
   becameAlert,
   zonesEntered,
   isNotFound,
+  isKnownSeverity,
   type Event,
   type ReviewSegment,
   type FrigateMessage,
@@ -29,8 +30,21 @@ if (msg.topic === 'reviews') {
   void [z, name];
 }
 const ws = decodeWS('{}');
-// @ts-expect-error severity is a union
-await c.reviews({ severity: 'high' });
+// A newer Frigate's severity still type checks, and isKnownSeverity narrows it.
+await c.reviews({ severity: 'critical' });
+const sev = rs[0]?.severity;
+if (isKnownSeverity(sev)) {
+  const known: 'alert' | 'detection' = sev;
+  void known;
+}
+const proxied = new FrigateClient('https://nvr.example.com:8971', {
+  proxy: { secret: 's', user: { name: 'Remote-User', value: 'bot' } },
+  headers: { 'CF-Access-Client-Id': 'id' },
+});
+const hdrs: Record<string, string> = proxied.requestHeaders();
+// @ts-expect-error proxy user needs a name and a value
+void new FrigateClient('http://f', { proxy: { user: { name: 'Remote-User' } } });
+void hdrs;
 try {
   await c.event('x');
 } catch (e) {

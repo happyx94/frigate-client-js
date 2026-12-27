@@ -1,5 +1,6 @@
 import type {
   Availability,
+  Severity,
   EventMessage,
   FrigateMessage,
   ReviewMessage,
@@ -16,6 +17,14 @@ export const DEFAULT_TOPIC_PREFIX = 'frigate';
 
 /** Topics with a decoder, without the prefix. The websocket uses the same names. */
 export const TOPICS = Object.freeze(['events', 'reviews', 'tracked_object_update', 'triggers', 'available'] as const);
+
+/** The severities this version knows. Frigate may add more; those still decode, as the raw string. */
+export const KNOWN_SEVERITIES = Object.freeze(['alert', 'detection'] as const);
+
+/** Whether s is one of `KNOWN_SEVERITIES`. */
+export function isKnownSeverity(s: Severity | null | undefined): s is (typeof KNOWN_SEVERITIES)[number] {
+  return (KNOWN_SEVERITIES as readonly unknown[]).includes(s);
+}
 
 /** Thrown by the decoders for topics with no type here, such as per-camera counts and ON/OFF states. */
 export class UnhandledTopicError extends Error {

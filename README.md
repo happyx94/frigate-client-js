@@ -9,7 +9,7 @@ JSON it publishes over MQTT and its websocket.
 Maintained by [@happyx94](https://github.com/happyx94). Not affiliated with or endorsed by Frigate, Inc. or the
 Frigate project. There is also a Go version: [frigate-client-go](https://github.com/happyx94/frigate-client-go).
 
-- No dependencies. Uses `fetch`, so it runs on Node 18+, Deno, Bun and in browsers.
+- No dependencies. Uses `fetch`, so it runs on Node 20+, Deno, Bun and in browsers.
 - ESM and CommonJS builds with type definitions.
 - Types are written against what Frigate actually sends, not its OpenAPI spec, which leaves out many endpoints and
   says `date-time` where the server sends float Unix seconds.
@@ -80,8 +80,39 @@ client should keep working after that.
 
 If you changed `auth.cookie_name` in your Frigate config, set `cookieName` to match.
 
+### Proxies
+
+If the Frigate config sets `proxy.auth_secret`, pass it as `proxy.secret`. Every authenticated request on 8971
+needs it, even one with a valid token. A service that reaches Frigate directly with Frigate's own auth turned off can
+send the user and role headers from `proxy.header_map` too. Frigate trusts those as sent, so keep the secret set.
+
+```ts
+const frigate = new FrigateClient('https://nvr.internal:8971', {
+  proxy: {
+    secret: process.env.FRIGATE_PROXY_SECRET,
+    user: { name: 'Remote-User', value: 'nvr-bot' },
+    role: { name: 'Remote-Groups', value: 'viewer' },
+  },
+});
+```
+
+Anything else a proxy in front of Frigate wants, like an access service token, goes in `headers`. Both go on every
+request, the login included. A Headers object or a list of pairs works too. The client refuses names it or fetch
+sets itself (`Host`, `Content-Type`, `Content-Length`, `X-CSRF-Token`, the connection headers, and `Authorization`
+when `token` or `user` is set) instead of sending two values. A proxy that takes basic auth in `Authorization` can't
+be combined with `login()`, since the Frigate token goes in the same header.
+
+Players and image loaders fetch URLs from `clipURL`, `snapshotURL` and friends themselves. `requestHeaders()` gives
+them the same headers, token included. It's a copy, so take a fresh one after a login.
+
+### Browsers
+
 In a browser page served from Frigate's own origin, set `credentials: 'include'`. Browsers don't let scripts read
 the login cookie, so the browser keeps the session instead of the client.
+
+`proxy.secret` and anything in `headers` are readable by every script on the page, so keep them out of browser
+code. Browsers also drop headers they forbid, like `Cookie`, and custom headers on a cross-origin request need a
+CORS preflight that Frigate doesn't answer.
 
 ## MQTT and websocket
 
@@ -128,6 +159,8 @@ at `/ws`, pass each frame to `decodeWS`.
   in `data.sub_label_score` and `data.recognized_license_plate_score`.
 - Event boxes from the REST API are relative (0 to 1) `[x, y, w, h]`. Boxes in MQTT messages are pixels
   `[x1, y1, x2, y2]`. That is how Frigate sends them.
+- `severity` is typed as `'alert' | 'detection'` plus any other string, so a value a newer Frigate adds comes
+  through as sent. `isKnownSeverity` checks for the two this version knows.
 - Field names stay snake_case as on the wire, so the types also fit responses you fetch with `getJSON`.
 - `Event` is also exported as `FrigateEvent`, for code that also uses the DOM `Event` type.
 - Array filters are sent comma separated, as Frigate expects, so camera and label names can't contain commas.

@@ -20,8 +20,11 @@ export interface Attribute {
   score: number;
 }
 
-/** How Frigate ranks a review item. */
-export type Severity = 'alert' | 'detection';
+/**
+ * How Frigate ranks a review item. A value this version doesn't list, from a newer Frigate, comes
+ * through as the string Frigate sent. `isKnownSeverity` tells them apart.
+ */
+export type Severity = 'alert' | 'detection' | (string & {});
 
 /** A tracked object as stored by Frigate and returned by `/api/events`. Also exported as `FrigateEvent`. */
 export interface Event {
@@ -65,7 +68,7 @@ export interface EventData {
   description?: string;
   average_estimated_speed?: number;
   velocity_angle?: number;
-  max_severity?: string;
+  max_severity?: Severity;
   path_data?: unknown;
   [key: string]: unknown;
 }
@@ -194,7 +197,7 @@ export interface TrackedObject {
   /** top score per attribute label seen so far, like `face` */
   attributes: Record<string, number>;
   current_attributes: Attribute[];
-  max_severity?: string | null;
+  max_severity?: Severity | null;
   current_estimated_speed?: number;
   average_estimated_speed?: number;
   velocity_angle?: number;
