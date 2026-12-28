@@ -949,13 +949,20 @@ export class FrigateClient {
   }
 
   /**
-   * Hours with recordings for one camera, grouped by day, newest first (a DST change in the range can
-   * put days out of order). `timezone` is an IANA name
-   * such as `Europe/Berlin`; left out means UTC.
+   * Hours with recordings for one camera, grouped by day, days and hours newest first. `timezone` is
+   * an IANA name such as `Europe/Berlin`; left out means UTC. Frigate builds the list one UTC offset
+   * at a time, so across a DST change it sends the older days first and splits the day of the change;
+   * this sorts them. The hour repeated when clocks go back shows up twice, the later one first.
    */
   async recordingsSummary(camera: string, timezone?: string, opts: CallOptions = {}): Promise<RecordingSummaryDay[]> {
     const list = await this.getJSON<unknown>(`/${enc(camera)}/recordings/summary`, { timezone: timezone || 'utc' }, opts);
-    return Array.isArray(list) ? (list as RecordingSummaryDay[]) : [];
+    if (!Array.isArray(list)) return [];
+    const days = (list as (RecordingSummaryDay | null)[]).filter((d): d is RecordingSummaryDay => d !== null && typeof d === 'object');
+    const desc = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0);
+    days.sort((a, b) => desc(a.day, b.day));
+    // Hours are reversed first so the repeated hour lists the later one first.
+    for (const d of days) if (Array.isArray(d.hours)) d.hours.reverse().sort((a, b) => desc(a.hour, b.hour));
+    return days;
   }
 
   /**

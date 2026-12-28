@@ -250,6 +250,21 @@ test('recordingsSummary and recordingDays', async () => {
   assert.deepEqual(calls[3].query, { cameras: 'porch,back yard', timezone: 'UTC' });
 });
 
+test('recordingsSummary sorts days and hours across a DST change', async () => {
+  const h = (hour) => ({ hour, events: 0, motion: 0, objects: 0, duration: 10 });
+  const { fetch } = fake({
+    'GET /api/porch/recordings/summary': () => [
+      { day: '2026-11-01', events: 0, hours: [h('01'), h('00'), h('03'), h('02'), { ...h('01'), duration: 20 }] },
+      { day: '2026-10-31', events: 0, hours: [h('23')] },
+      { day: '2026-11-02', events: 0, hours: [h('05')] },
+    ],
+  });
+  const days = await new FrigateClient('http://f', { fetch }).recordingsSummary('porch');
+  const got = days.flatMap((d) => [d.day, ...d.hours.map((x) => x.hour)]);
+  assert.deepEqual(got, ['2026-11-02', '05', '2026-11-01', '03', '02', '01', '01', '00', '2026-10-31', '23']);
+  assert.equal(days[1].hours[2].duration, 20);
+});
+
 test('recordingDays and recordingsSummary handle an empty answer', async () => {
   const { fetch } = fake({ 'GET /api/recordings/summary': () => ({}), 'GET /api/porch/recordings/summary': () => [] });
   const c = new FrigateClient('http://f', { fetch });

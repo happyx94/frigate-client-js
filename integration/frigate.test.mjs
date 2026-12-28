@@ -122,13 +122,19 @@ test('recordings', { skip }, async () => {
   assert.ok(cam.length && isToday(cam[cam.length - 1]), JSON.stringify(cam));
   assert.deepEqual(await c.recordingDays(['no_such_cam']), []);
 
-  // The 1970 hour is one gap; the span of the segments themselves is mostly covered.
+  // The 1970 hour is one gap. Frigate counts a step as recorded when any segment overlaps it, so
+  // the recorded span in one step, and the inside of a segment at 1 s steps, have no gaps.
   assert.deepEqual(await c.recordingGaps({ cameras: ['test_cam'], after: 1000, before: 4600 }), [
     { start_time: 1000, end_time: 4600 },
   ]);
-  const covered = await c.recordingGaps({ after: first.start_time, before: last.end_time, scale: 5 });
-  const missing = covered.reduce((n, g) => n + g.end_time - g.start_time, 0);
-  assert.ok(missing <= (last.end_time - first.start_time) / 2, JSON.stringify(covered));
+  const span = last.end_time - first.start_time + 2;
+  const covered = await c.recordingGaps({ cameras: ['test_cam'], after: first.start_time, before: last.end_time, scale: span });
+  assert.deepEqual(covered, []);
+  for (const r of [first, last]) {
+    if (r.end_time - r.start_time <= 2) continue;
+    const inside = await c.recordingGaps({ cameras: ['test_cam'], after: r.start_time + 0.5, before: r.end_time - 0.5, scale: 1 });
+    assert.deepEqual(inside, [], JSON.stringify(r));
+  }
 
   // A clip of the last two segments is a fragmented MP4. Read only the start of it.
   const res = await c.recordingClip('test_cam', recs[recs.length - 2].start_time, last.end_time);
