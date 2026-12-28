@@ -1,5 +1,5 @@
 import { normalizeEvent, normalizeReview, toTimestamp } from './decode.js';
-import type { Event, Recording, RecordingGap, RecordingSummaryDay, ReviewSegment, Severity, Stats } from './types.js';
+import type { Event, Export, ExportJob, Recording, RecordingGap, RecordingSummaryDay, ReviewSegment, Severity, Stats } from './types.js';
 
 /** How much a call reads into memory by default: 64 MiB. See `ClientOptions.maxResponseSize`. */
 export const DEFAULT_MAX_RESPONSE_SIZE = 64 * 1024 * 1024;
@@ -215,6 +215,47 @@ export interface RecordingGapsQuery extends RecordingsQuery {
   scale?: number;
 }
 
+/** Options for `startExport`. */
+export interface ExportOptions {
+  /** friendly name shown in Frigate's UI; Frigate picks one when left out */
+  name?: string;
+  /** export the low resolution preview footage instead of the recordings */
+  preview?: boolean;
+  /**
+   * Speed the export up 25 times. On Frigate 0.18 this uses the custom export endpoint with
+   * Frigate's default timelapse settings; older servers get the `timelapse_25x` playback option.
+   */
+  timelapse?: boolean;
+}
+
+/** Options for `waitForExport`. */
+export interface WaitOptions extends CallOptions {
+  /** time between polls in milliseconds, 1000 by default */
+  intervalMs?: number;
+  /** give up after this many milliseconds; no limit by default */
+  timeoutMs?: number;
+}
+
+/** Thrown by `waitForExport` when Frigate 0.18 reports the export job as failed or cancelled. */
+export class ExportFailedError extends Error {
+  readonly id: string;
+  readonly status: string;
+  constructor(id: string, status: string, message?: string | null) {
+    super(`frigate: export ${id} ${status}${message ? `: ${message}` : ''}`);
+    this.name = 'ExportFailedError';
+    this.id = id;
+    this.status = status;
+  }
+}
+
+/** Thrown by `waitForExport` when `timeoutMs` runs out. */
+export class TimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TimeoutError';
+  }
+}
+
 export interface SnapshotOptions {
   /** draw the object box */
   boundingBox?: boolean;
@@ -247,6 +288,48 @@ function ts(t: TimeInput): string {
   const n = typeof t === 'number' ? t : toTimestamp(t);
   if (n === null || !Number.isFinite(n)) throw new TypeError('frigate: invalid time');
   return String(n);
+}
+
+// Unix seconds of 10000-01-01T00:00:00Z.
+const YEAR_10000 = 253402300800;
+
+// A time after the Unix epoch and before the year 10000, as the gap and export calls need.
+function inRange(n: number): boolean {
+  return Number.isFinite(n) && n > 0 && n < YEAR_10000;
+}
+
+// Frigate's own 404 for a route it doesn't have, as opposed to one of its JSON answers.
+function isMissingRoute(err: unknown): boolean {
+  if (!(err instanceof FrigateError) || err.status !== 404) return false;
+  try {
+    const j = JSON.parse(err.body) as { detail?: unknown; message?: unknown };
+    return j.detail === 'Not Found' && j.message === undefined;
+  } catch {
+    return false;
+  }
+}
+
+// "0.15.2-abc" older than major.minor? False when it doesn't parse.
+function versionBefore(v: string, major: number, minor: number): boolean {
+  const m = /^v?(\d+)\.(\d+)/.exec(v.trim());
+  if (!m) return false;
+  const ma = Number(m[1]);
+  const mi = Number(m[2]);
+  return ma < major || (ma === major && mi < minor);
+}
+
+// Timers without DOM or Node types.
+const timers = globalThis as unknown as {
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(id: unknown): void;
+};
+
+function sleep(ms: number, signal: AbortSignalLike | undefined): Promise<void> {
+  let timer: unknown;
+  const p = new Promise<void>((resolve) => {
+    timer = timers.setTimeout(resolve, ms);
+  });
+  return raceSignal(p, signal).finally(() => timers.clearTimeout(timer));
 }
 
 // Both bounds are always sent: Frigate's own defaults are fixed when the server starts, so it would
@@ -723,23 +806,37 @@ export class FrigateClient {
     path: string,
     init: { query?: Query; body?: unknown; signal?: AbortSignalLike } = {},
   ): Promise<ResponseLike> {
-    const hasBody = init.body !== undefined;
-    const bodyText = hasBody ? JSON.stringify(init.body) : undefined;
+    return this.#send(method, this.url(path, init.query), init.body, init.signal, false);
+  }
+
+  // `fresh` skips the 5 second cache Frigate's nginx keeps for JSON GETs, so a change made a moment
+  // ago shows up.
+  async #send(
+    method: string,
+    url: string,
+    reqBody: unknown,
+    signal: AbortSignalLike | undefined,
+    fresh: boolean,
+  ): Promise<ResponseLike> {
+    const hasBody = reqBody !== undefined;
+    const bodyText = hasBody ? JSON.stringify(reqBody) : undefined;
     const write = !['GET', 'HEAD'].includes(method.toUpperCase());
     for (let attempt = 0; ; attempt++) {
       const sent = this.#token;
-      const res = await this.#fetch(this.url(path, init.query), {
+      const headers = this.#baseHeaders(hasBody, true, write);
+      if (fresh) headers['x-cache-bypass'] = '1';
+      const res = await this.#fetch(url, {
         method,
-        headers: this.#baseHeaders(hasBody, true, write),
+        headers,
         ...(bodyText !== undefined ? { body: bodyText } : {}),
-        signal: init.signal,
+        signal,
         credentials: this.#credentials,
       });
       this.#adoptRefreshed(res, sent);
       if (res.ok) return res;
       const body = await readLimited(res);
       if (res.status === 401 && attempt === 0 && this.#user) {
-        await this.#relogin(sent, init.signal);
+        await this.#relogin(sent, signal);
         continue;
       }
       throw new FrigateError(res.status, errorMessage(res.status, body), body);
@@ -761,6 +858,16 @@ export class FrigateClient {
       return JSON.parse(text) as T;
     } catch (err) {
       throw new FrigateError(res.status, `frigate: decode ${method} ${path}: ${(err as Error).message}`, text.slice(0, 65536));
+    }
+  }
+
+  async #freshJSON<T>(path: string, opts: CallOptions): Promise<T> {
+    const res = await this.#send('GET', this.url(path), undefined, opts.signal, true);
+    const text = await readCapped(res, this.#maxBody, `GET ${path}`, 'text');
+    try {
+      return JSON.parse(text) as T;
+    } catch (err) {
+      throw new FrigateError(res.status, `frigate: decode GET ${path}: ${(err as Error).message}`, text.slice(0, 65536));
     }
   }
 
@@ -982,11 +1089,17 @@ export class FrigateClient {
   /**
    * Time ranges where none of the cameras recorded. Frigate walks the range in steps of `scale`
    * seconds, so gap edges fall on those steps and are cut to whole seconds; the first gap can start
-   * just before `after` and the last can end just before `before`. Frigate treats a bound of 0 as not
-   * set. A long range at a small scale is slow on the server. Needs Frigate 0.17 or newer.
+   * just before `after` and the last can end just before `before`. A long range at a small scale is
+   * slow on the server, so both bounds must be after the Unix epoch and before the year 10000, or this
+   * throws a TypeError before sending. Needs Frigate 0.17 or newer.
    */
   async recordingGaps(q: RecordingGapsQuery = {}, opts: CallOptions = {}): Promise<RecordingGap[]> {
-    const query: Query = { ...recordingWindow(q), cameras: recordingCameras(q.cameras) };
+    const w = recordingWindow(q);
+    // Frigate walks the range step by step, so a far-off bound would take forever.
+    if (!inRange(Number(w.after)) || !inRange(Number(w.before))) {
+      throw new TypeError('frigate: recordingGaps needs times after the Unix epoch and before the year 10000');
+    }
+    const query: Query = { ...w, cameras: recordingCameras(q.cameras) };
     if (q.scale !== undefined && Number.isFinite(q.scale) && q.scale > 0) {
       query.scale = Math.max(1, Math.floor(Math.min(q.scale, 2147483647)));
     }
@@ -1014,6 +1127,133 @@ export class FrigateClient {
     const e = ts(end);
     if (!(Number(e) > Number(s))) throw new TypeError('frigate: recordingClip needs an end after the start');
     return this.request('GET', `/${enc(camera)}/start/${s}/end/${e}/clip.mp4`, { signal: opts.signal });
+  }
+
+  // Exports
+
+  /** All exports on cameras the user can see, newest first. Export reads skip Frigate's short API cache. */
+  async exports(opts: CallOptions = {}): Promise<Export[]> {
+    const list = await this.#freshJSON<unknown>('/exports', opts);
+    return Array.isArray(list) ? (list as Export[]) : [];
+  }
+
+  /** One export. A missing one throws a FrigateError for which `isNotFound` is true. */
+  export(id: string, opts: CallOptions = {}): Promise<Export> {
+    return this.#freshJSON<Export>(`/exports/${enc(id)}`, opts);
+  }
+
+  /** The job behind an export started recently. Needs Frigate 0.18 or newer; older servers answer 404. */
+  exportJob(id: string, opts: CallOptions = {}): Promise<ExportJob> {
+    return this.#freshJSON<ExportJob>(`/jobs/export/${enc(id)}`, opts);
+  }
+
+  /**
+   * Asks Frigate to export a camera's footage between two times and returns the new export's ID.
+   * Frigate works in whole seconds and writes the file in the background; use `waitForExport`.
+   * It answers 400 when nothing was recorded in the range. Both bounds must be after the Unix epoch
+   * and before the year 10000, with `end` after `start`, or this throws a TypeError before sending.
+   */
+  async startExport(camera: string, start: TimeInput, end: TimeInput, o: ExportOptions = {}, opts: CallOptions = {}): Promise<string> {
+    const s = Number(ts(start));
+    const e = Number(ts(end));
+    if (!inRange(s) || !inRange(e)) {
+      throw new TypeError('frigate: startExport needs times after the Unix epoch and before the year 10000');
+    }
+    if (!(e > s)) throw new TypeError('frigate: startExport needs an end after the start');
+    const body: Record<string, string> = { source: o.preview ? 'preview' : 'recordings' };
+    if (o.name) body.name = o.name;
+    const tail = `/${enc(camera)}/start/${s}/end/${e}`;
+    if (o.timelapse) {
+      try {
+        return await this.#startExport(`/export/custom${tail}`, body, opts);
+      } catch (err) {
+        // Before 0.18 there is no custom endpoint and the route itself is missing.
+        if (!isMissingRoute(err)) throw err;
+      }
+      body.playback = 'timelapse_25x';
+    }
+    return this.#startExport(`/export${tail}`, body, opts);
+  }
+
+  async #startExport(path: string, body: Record<string, string>, opts: CallOptions): Promise<string> {
+    const r = await this.#action<{ export_id?: unknown }>('POST', path, body, opts);
+    if (typeof r.export_id !== 'string' || !r.export_id) {
+      throw new FrigateError(200, `frigate: POST ${path}: no export_id in the response`, JSON.stringify(r));
+    }
+    return r.export_id;
+  }
+
+  /**
+   * Polls until the export is done and returns it. Stop it with `signal`, or set `timeoutMs` to get a
+   * TimeoutError. On Frigate 0.18 a failed or cancelled job throws an ExportFailedError; older servers
+   * drop a failed export, so the wait runs until the timeout or the signal.
+   */
+  async waitForExport(id: string, o: WaitOptions = {}): Promise<Export> {
+    const interval = o.intervalMs !== undefined && o.intervalMs > 0 ? o.intervalMs : 1000;
+    const deadline = o.timeoutMs !== undefined && o.timeoutMs >= 0 ? Date.now() + o.timeoutMs : Infinity;
+    const opts = { signal: o.signal };
+    for (;;) {
+      try {
+        const e = await this.export(id, opts);
+        if (!e.in_progress) return e;
+      } catch (err) {
+        if (!isNotFound(err)) throw err;
+        // A queued export has no row yet. Frigate 0.18 can say whether the job is still coming.
+        let job: ExportJob | undefined;
+        try {
+          job = await this.exportJob(id, opts);
+        } catch (jerr) {
+          if (!isNotFound(jerr)) throw jerr;
+        }
+        if (job?.status === 'failed' || job?.status === 'cancelled') throw new ExportFailedError(id, job.status, job.error_message);
+        if (job?.status === 'success') throw err; // finished, then deleted
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) throw new TimeoutError(`frigate: export ${id} was not done after ${o.timeoutMs} ms`);
+      await sleep(Math.min(interval, left), o.signal);
+    }
+  }
+
+  /**
+   * Changes an export's friendly name. Needs an admin. Frigate 0.15 and older take the name in the
+   * path, which this handles by checking the server version first.
+   */
+  async renameExport(id: string, name: string, opts: CallOptions = {}): Promise<void> {
+    if (!name) throw new TypeError('frigate: renameExport needs a name');
+    let old = false;
+    try {
+      old = versionBefore(await this.version(opts), 0, 16);
+    } catch {
+      /* assume a current server */
+    }
+    if (old) await this.#action('PATCH', `/export/${enc(id)}/${enc(name)}`, undefined, opts);
+    else await this.#action('PATCH', `/export/${enc(id)}/rename`, { name }, opts);
+  }
+
+  /** Deletes an export and its file. Needs an admin; Frigate refuses while the file is being written. */
+  async deleteExport(id: string, opts: CallOptions = {}): Promise<void> {
+    try {
+      await this.#action('POST', '/exports/delete', { ids: [id] }, opts);
+    } catch (err) {
+      // Before 0.18 each export had its own DELETE.
+      if (!(err instanceof FrigateError) || err.status !== 405) throw err;
+      await this.#action('DELETE', `/export/${enc(id)}`, undefined, opts);
+    }
+  }
+
+  /** URL of an export's MP4. Frigate serves exports next to the API, behind the same auth. */
+  exportVideoURL(e: Pick<Export, 'id' | 'video_path'>): string {
+    const base = String(e.video_path ?? '').split('/').pop() ?? '';
+    if (!base || base === '.' || base === '..') throw new TypeError(`frigate: export ${e.id} has no video path`);
+    return this.baseURL.replace(/\/api$/, '') + '/exports/' + enc(base);
+  }
+
+  /**
+   * An export's MP4 as a response; read `body` as a stream or call `arrayBuffer()`. Not capped by
+   * `maxResponseSize`. Wait until the export is done first, or the file may be cut short.
+   */
+  exportVideo(e: Pick<Export, 'id' | 'video_path'>, opts: CallOptions = {}): Promise<ResponseLike> {
+    return this.#send('GET', this.exportVideoURL(e), undefined, opts.signal, false);
   }
 
   // Media

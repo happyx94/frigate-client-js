@@ -156,6 +156,67 @@ test('recordings', { skip }, async () => {
   await assert.rejects(c.recordingClip('test_cam', 1000, 1010), (e) => e.status === 400);
 });
 
+test('exports: start, wait, list, download, rename, delete', { skip: authURL ? false : 'FRIGATE_AUTH_URL not set' }, async () => {
+  // The internal port acts as admin, which renaming and deleting need.
+  const admin = new FrigateClient(url);
+  const proxy = proxySecret ? { secret: proxySecret } : undefined;
+  const viewer = new FrigateClient(authURL, { user: process.env.FRIGATE_USER, password: process.env.FRIGATE_PASSWORD, proxy });
+  const recs = await until(async () => {
+    const r = await admin.recordings('test_cam');
+    return r.length >= 2 ? r : null;
+  }, 180000);
+  const start = recs[0].start_time;
+  const end = recs[1].end_time;
+  const created = [];
+  try {
+    // A viewer can export a camera it can see.
+    const id = await viewer.startExport('test_cam', start, end, { name: 'ci export' });
+    created.push(id);
+    const e = await viewer.waitForExport(id, { intervalMs: 500, timeoutMs: 120000 });
+    assert.equal(e.id, id);
+    assert.equal(e.camera, 'test_cam');
+    assert.equal(e.name, 'ci export');
+    assert.equal(e.in_progress, false);
+    assert.ok((await viewer.exports()).some((x) => x.id === id));
+
+    // The file is served next to the API, behind the same auth, and streamed.
+    const res = await viewer.exportVideo(e);
+    const reader = res.body.getReader();
+    let head = new Uint8Array(0);
+    while (head.length < 1024) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      head = new Uint8Array([...head, ...value]);
+    }
+    await reader.cancel();
+    assert.ok(head.length >= 1024, `${head.length} bytes`);
+    assert.equal(new TextDecoder().decode(head.subarray(4, 8)), 'ftyp');
+
+    // Renaming needs an admin.
+    await assert.rejects(viewer.renameExport(id, 'renamed'), (err) => err.status === 403);
+    await admin.renameExport(id, 'renamed');
+    assert.equal((await viewer.export(id)).name, 'renamed');
+
+    // A timelapse goes through the custom endpoint on 0.18.
+    const tl = await admin.startExport('test_cam', start, end, { name: 'ci timelapse', timelapse: true });
+    created.push(tl);
+    const t = await admin.waitForExport(tl, { intervalMs: 500, timeoutMs: 120000 });
+    assert.equal(t.name, 'ci timelapse');
+    assert.equal(t.in_progress, false);
+
+    // Nothing recorded in 1970.
+    await assert.rejects(viewer.startExport('test_cam', 1000, 1030), (err) => err.status === 400);
+
+    for (const x of [id, tl]) {
+      await admin.deleteExport(x);
+      await assert.rejects(viewer.export(x), (err) => isNotFound(err));
+    }
+    created.length = 0;
+  } finally {
+    for (const x of created) await admin.deleteExport(x).catch(() => {});
+  }
+});
+
 test('auth port: 401, login on demand, token reuse', { skip: authURL ? false : 'FRIGATE_AUTH_URL not set' }, async () => {
   const user = process.env.FRIGATE_USER;
   const password = process.env.FRIGATE_PASSWORD;

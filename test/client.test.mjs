@@ -279,14 +279,14 @@ test('recordingGaps sends both bounds, cameras and a whole-second scale', async 
   assert.deepEqual(gaps, [{ start_time: 1000, end_time: 4600 }]);
   assert.deepEqual(calls[0].query, { after: '1000', before: '4600', cameras: 'porch', scale: '5' });
 
-  await c.recordingGaps({ after: 0, before: 10, scale: 0.2 });
+  await c.recordingGaps({ after: 1, before: 10, scale: 0.2 });
   assert.equal(calls[1].query.scale, '1');
   assert.equal(calls[1].query.cameras, 'all');
-  await c.recordingGaps({ after: 0, before: 10, scale: 1e21 });
+  await c.recordingGaps({ after: 1, before: 10, scale: 1e21 });
   assert.equal(calls[2].query.scale, '2147483647');
   calls.splice(2, 1);
-  await c.recordingGaps({ after: 0, before: 10, scale: 0 });
-  await c.recordingGaps({ after: 0, before: 10, scale: -3 });
+  await c.recordingGaps({ after: 1, before: 10, scale: 0 });
+  await c.recordingGaps({ after: 1, before: 10, scale: -3 });
   assert.equal('scale' in calls[2].query, false);
   assert.equal('scale' in calls[3].query, false);
 
@@ -295,6 +295,11 @@ test('recordingGaps sends both bounds, cameras and a whole-second scale', async 
   assert.ok(Math.abs(Number(before) - Date.now() / 1000) < 5);
   assert.equal(Number(before) - Number(after), 3600);
   await assert.rejects(c.recordingGaps({ before: Number.POSITIVE_INFINITY }), TypeError);
+  const n = calls.length;
+  for (const q of [{ after: 0, before: 10 }, { after: -5, before: 10 }, { after: 1, before: 253402300800 }, { after: Number.NaN, before: 10 }, { before: -1 }]) {
+    await assert.rejects(c.recordingGaps(q), TypeError);
+  }
+  assert.equal(calls.length, n);
 });
 
 test('recordingClip streams the range and refuses a bad one', async () => {

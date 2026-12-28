@@ -2,6 +2,8 @@ export {
   FrigateClient,
   FrigateError,
   TooLargeError,
+  ExportFailedError,
+  TimeoutError,
   isNotFound,
   DEFAULT_COOKIE_NAME,
   DEFAULT_MAX_RESPONSE_SIZE,
@@ -24,6 +26,8 @@ export {
   type RecordingGapsQuery,
   type SnapshotOptions,
   type CreateEventOptions,
+  type ExportOptions,
+  type WaitOptions,
 } from './client.js';
 export {
   decodeMQTT,

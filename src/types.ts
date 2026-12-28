@@ -152,6 +152,37 @@ export interface RecordingGap {
   [key: string]: unknown;
 }
 
+/** A saved export from `exports` or `export`: an MP4 Frigate cut from a camera's recordings. */
+export interface Export {
+  /** such as `front_door_a1b2c3` */
+  id: string;
+  camera: string;
+  /** friendly name shown in Frigate's UI */
+  name: string;
+  /** start of the exported range */
+  date: Timestamp;
+  /** path of the MP4 on the Frigate host; see `exportVideoURL` */
+  video_path: string;
+  thumb_path: string;
+  /** true while Frigate is still writing the file */
+  in_progress: boolean;
+  [key: string]: unknown;
+}
+
+/** A queued or recent export job, from `exportJob`. Frigate 0.18 and later keep finished ones briefly. */
+export interface ExportJob {
+  id: string;
+  status: 'queued' | 'running' | 'success' | 'failed' | 'cancelled' | (string & {});
+  camera: string;
+  name?: string | null;
+  start_time?: Timestamp | null;
+  end_time?: Timestamp | null;
+  error_message?: string | null;
+  current_step?: string;
+  progress_percent?: number;
+  [key: string]: unknown;
+}
+
 /** The part of `/api/stats` that most tools look at. Other fields are kept as they come. */
 export interface Stats {
   service: ServiceStats;

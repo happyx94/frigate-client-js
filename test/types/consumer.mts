@@ -66,3 +66,20 @@ const cookieHeaders: Record<string, string> = cookieClient.requestHeaders();
 void cookieHeaders;
 // @ts-expect-error not a token transport
 new FrigateClient('https://nvr.example.com:8971', { fetch, tokenTransport: 'jwt' });
+
+// Exports.
+import { ExportFailedError, TimeoutError, type Export, type ExportJob, type ExportOptions, type ResponseLike, type WaitOptions } from 'frigate-client';
+const exportOpts: ExportOptions = { name: 'Porch', timelapse: true };
+const waitOpts: WaitOptions = { intervalMs: 500, timeoutMs: 60_000, signal: AbortSignal.timeout(90_000) };
+const exportId: string = await cookieClient.startExport('front_door', new Date(Date.now() - 60_000), new Date(), exportOpts);
+const done: Export = await cookieClient.waitForExport(exportId, waitOpts);
+const job: ExportJob = await cookieClient.exportJob(exportId);
+const video: ResponseLike = await cookieClient.exportVideo(done);
+const videoURL: string = cookieClient.exportVideoURL(done);
+try {
+  await cookieClient.deleteExport(done.id);
+} catch (e) {
+  if (e instanceof ExportFailedError) console.log(e.id, e.status);
+  if (e instanceof TimeoutError) console.log(e.message);
+}
+void [job.status, video, videoURL];

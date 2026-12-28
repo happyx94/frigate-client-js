@@ -53,6 +53,9 @@ Also covered:
 - recordings: `recordings` (last hour by default; the client always sends both bounds because Frigate's own
   defaults are fixed at server start), `recordingsSummary` (recorded hours per day), `recordingDays`,
   `recordingGaps` (time ranges with nothing recorded, Frigate 0.17+) and `recordingClip` (an MP4 of any range)
+- exports: `startExport` (a camera's footage between two times, optionally preview footage or a 25x timelapse),
+  `waitForExport`, `exports`, `export`, `exportVideo` (the MP4, streamed and not capped), `exportVideoURL`,
+  `renameExport`, `deleteExport`, and `exportJob` on Frigate 0.18
 - `stats`, `config`, `cameraNames`, `version`
 
 For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
@@ -62,6 +65,22 @@ second argument), for timeouts:
 ```ts
 await frigate.stats({ signal: AbortSignal.timeout(5000) });
 ```
+
+### Exports
+
+Frigate keeps exports as saved MP4s. Starting one returns at once and the file is written in the background:
+
+```ts
+const end = Date.now() / 1000;
+const id = await frigate.startExport('front_door', end - 60, end, { name: 'Porch' });
+const exp = await frigate.waitForExport(id, { timeoutMs: 300_000, signal });
+const res = await frigate.exportVideo(exp); // read res.body as a stream
+await frigate.deleteExport(id);
+```
+
+`waitForExport` throws a `TimeoutError` when `timeoutMs` runs out, an `ExportFailedError` when Frigate 0.18
+reports the job failed, and stops when `signal` aborts. Renaming and deleting need an admin. Frigate 0.18 moved
+timelapse, delete and the export jobs to new endpoints; the client falls back to the older ones by itself.
 
 ## Auth
 
@@ -200,7 +219,7 @@ at `/ws`, pass each frame to `decodeWS`.
 - `severity` is typed as `'alert' | 'detection'` plus any other string, so a value a newer Frigate adds comes
   through as sent. `isKnownSeverity` checks for the two this version knows.
 - Calls that read a whole body (JSON, snapshots, thumbnails, the latest frame, the version) stop at 64 MiB by
-  default and throw a `TooLargeError`. Change it with `maxResponseSize`; clips and `request()` are not capped.
+  default and throw a `TooLargeError`. Change it with `maxResponseSize`; clips, export videos and `request()` are not capped.
 - `recordingClip` copies the stream without re-encoding, so it starts at the keyframe at or before `start`. Frigate
   answers 400 when nothing was recorded in the range.
 - Review marks are per user. Frigate queues its database writes, so a mark can take a few seconds to show up in
