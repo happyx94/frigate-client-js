@@ -50,8 +50,10 @@ Also covered:
 - events: `event`, `setSubLabel`, `setDescription`, `retainEvent`, `deleteEvent`, manual `createEvent` and `endEvent`
 - media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip`, `latestFrame`, and URL helpers for links in
   notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
-- `recordings` (last hour by default; the client always sends both bounds because Frigate's own defaults are
-  fixed at server start), `stats`, `config`, `cameraNames`, `version`
+- recordings: `recordings` (last hour by default; the client always sends both bounds because Frigate's own
+  defaults are fixed at server start), `recordingsSummary` (recorded hours per day), `recordingDays`,
+  `recordingGaps` (time ranges with nothing recorded, Frigate 0.17+) and `recordingClip` (an MP4 of any range)
+- `stats`, `config`, `cameraNames`, `version`
 
 For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
 request to any API path. Every network method takes an optional `{ signal }` last (`request` takes it in its
@@ -199,6 +201,8 @@ at `/ws`, pass each frame to `decodeWS`.
   through as sent. `isKnownSeverity` checks for the two this version knows.
 - Calls that read a whole body (JSON, snapshots, thumbnails, the latest frame, the version) stop at 64 MiB by
   default and throw a `TooLargeError`. Change it with `maxResponseSize`; clips and `request()` are not capped.
+- `recordingClip` copies the stream without re-encoding, so it starts at the keyframe at or before `start`. Frigate
+  answers 400 when nothing was recorded in the range.
 - Review marks are per user. Frigate queues its database writes, so a mark can take a few seconds to show up in
   `reviews()`.
 - Field names stay snake_case as on the wire, so the types also fit responses you fetch with `getJSON`.

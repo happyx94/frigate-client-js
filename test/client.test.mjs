@@ -218,6 +218,93 @@ test('recordings', async () => {
   assert.equal(Number(before) - Number(after), 3600);
 });
 
+test('recordings drops a null heatmap and keeps a real one', async () => {
+  const { fetch } = fake({
+    'GET /api/porch/recordings': () => [
+      { id: 'a', start_time: 1, end_time: 2, motion_heatmap: null },
+      { id: 'b', start_time: 2, end_time: 3, motion_heatmap: { 3: 7 } },
+    ],
+  });
+  const r = await new FrigateClient('http://f', { fetch }).recordings('porch', { after: 0, before: 10 });
+  assert.equal('motion_heatmap' in r[0], false);
+  assert.deepEqual(r[1].motion_heatmap, { 3: 7 });
+});
+
+test('recordingsSummary and recordingDays', async () => {
+  const { fetch, calls } = fake({
+    'GET /api/porch/recordings/summary': () => [
+      { day: '2026-12-02', events: 1, hours: [{ hour: '07', events: 1, motion: 5, objects: 2, duration: 3600 }] },
+    ],
+    'GET /api/recordings/summary': () => ({ '2026-12-02': true, '2026-11-30': true, '2026-12-01': false }),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  const days = await c.recordingsSummary('porch', 'Europe/Berlin');
+  assert.deepEqual(calls[0].query, { timezone: 'Europe/Berlin' });
+  assert.equal(days[0].hours[0].duration, 3600);
+  await c.recordingsSummary('porch');
+  assert.deepEqual(calls[1].query, { timezone: 'utc' });
+
+  assert.deepEqual(await c.recordingDays(), ['2026-11-30', '2026-12-02']);
+  assert.deepEqual(calls[2].query, { cameras: 'all', timezone: 'utc' });
+  await c.recordingDays(['porch', 'back yard'], 'UTC');
+  assert.deepEqual(calls[3].query, { cameras: 'porch,back yard', timezone: 'UTC' });
+});
+
+test('recordingDays and recordingsSummary handle an empty answer', async () => {
+  const { fetch } = fake({ 'GET /api/recordings/summary': () => ({}), 'GET /api/porch/recordings/summary': () => [] });
+  const c = new FrigateClient('http://f', { fetch });
+  assert.deepEqual(await c.recordingDays(['nope']), []);
+  assert.deepEqual(await c.recordingsSummary('porch'), []);
+});
+
+test('recordingGaps sends both bounds, cameras and a whole-second scale', async () => {
+  const { fetch, calls } = fake({ 'GET /api/recordings/unavailable': () => [{ start_time: 1000, end_time: 4600 }] });
+  const c = new FrigateClient('http://f', { fetch });
+  const gaps = await c.recordingGaps({ cameras: ['porch'], after: 1000, before: new Date(4600000), scale: 5.9 });
+  assert.deepEqual(gaps, [{ start_time: 1000, end_time: 4600 }]);
+  assert.deepEqual(calls[0].query, { after: '1000', before: '4600', cameras: 'porch', scale: '5' });
+
+  await c.recordingGaps({ after: 0, before: 10, scale: 0.2 });
+  assert.equal(calls[1].query.scale, '1');
+  assert.equal(calls[1].query.cameras, 'all');
+  await c.recordingGaps({ after: 0, before: 10, scale: 1e21 });
+  assert.equal(calls[2].query.scale, '2147483647');
+  calls.splice(2, 1);
+  await c.recordingGaps({ after: 0, before: 10, scale: 0 });
+  await c.recordingGaps({ after: 0, before: 10, scale: -3 });
+  assert.equal('scale' in calls[2].query, false);
+  assert.equal('scale' in calls[3].query, false);
+
+  await c.recordingGaps();
+  const { after, before } = calls[4].query;
+  assert.ok(Math.abs(Number(before) - Date.now() / 1000) < 5);
+  assert.equal(Number(before) - Number(after), 3600);
+  await assert.rejects(c.recordingGaps({ before: Number.POSITIVE_INFINITY }), TypeError);
+});
+
+test('recordingClip streams the range and refuses a bad one', async () => {
+  const big = 'x'.repeat(5000);
+  const { fetch, calls } = fake({ 'GET /api/front%20door/start/100/end/200.5/clip.mp4': () => new Response(big) });
+  const c = new FrigateClient('http://f', { fetch, maxResponseSize: 100 });
+  const res = await c.recordingClip('front door', 100, new Date(200500));
+  assert.equal((await res.text()).length, 5000);
+  assert.equal(calls.length, 1);
+  await assert.rejects(c.recordingClip('front door', 200, 200), TypeError);
+  await assert.rejects(c.recordingClip('front door', 300, 200), TypeError);
+  await assert.rejects(c.recordingClip('front door', Number.NaN, 200), TypeError);
+  assert.equal(calls.length, 1);
+});
+
+test('recordingClip passes on the 400 Frigate sends for an empty range', async () => {
+  const { fetch } = fake({
+    'GET /api/porch/start/1000/end/1010/clip.mp4': () =>
+      new Response(JSON.stringify({ success: false, message: 'No recordings found for the specified time range' }), { status: 400 }),
+  });
+  const err = await new FrigateClient('http://f', { fetch }).recordingClip('porch', 1000, 1010).catch((e) => e);
+  assert.ok(err instanceof FrigateError);
+  assert.equal(err.status, 400);
+});
+
 function loginResponse(token, cookieName = 'frigate_token') {
   return new Response('', {
     status: 200,

@@ -115,7 +115,40 @@ export interface Recording {
   segment_size: number;
   motion: number;
   objects: number;
+  /** Frigate 0.18 and later. Left out when Frigate sends none or null. */
   motion_heatmap?: unknown;
+  [key: string]: unknown;
+}
+
+/** One day from `recordingsSummary`. */
+export interface RecordingSummaryDay {
+  /** YYYY-MM-DD in the requested time zone */
+  day: string;
+  /** events with a clip in the recorded hours of that day */
+  events: number;
+  /** hours with recordings, newest first (a DST change can reorder them) */
+  hours: RecordingSummaryHour[];
+  [key: string]: unknown;
+}
+
+/** One hour of a `RecordingSummaryDay`. */
+export interface RecordingSummaryHour {
+  /** "00" to "23" */
+  hour: string;
+  events: number;
+  /** sum of segment motion */
+  motion: number;
+  /** sum of segment objects */
+  objects: number;
+  /** seconds recorded */
+  duration: number;
+  [key: string]: unknown;
+}
+
+/** A time range with no recordings, from `recordingGaps`. */
+export interface RecordingGap {
+  start_time: Timestamp;
+  end_time: Timestamp;
   [key: string]: unknown;
 }
 

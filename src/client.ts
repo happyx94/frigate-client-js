@@ -1,5 +1,5 @@
 import { normalizeEvent, normalizeReview, toTimestamp } from './decode.js';
-import type { Event, Recording, ReviewSegment, Severity, Stats } from './types.js';
+import type { Event, Recording, RecordingGap, RecordingSummaryDay, ReviewSegment, Severity, Stats } from './types.js';
 
 /** How much a call reads into memory by default: 64 MiB. See `ClientOptions.maxResponseSize`. */
 export const DEFAULT_MAX_RESPONSE_SIZE = 64 * 1024 * 1024;
@@ -198,10 +198,21 @@ export interface ReviewsQuery {
   limit?: number;
 }
 
-/** Frigate returns the last hour when after and before are both left out. */
+/** `before` defaults to now and `after` to one hour before `before`. Both are always sent. */
 export interface RecordingsQuery {
   after?: TimeInput;
   before?: TimeInput;
+}
+
+/** Bounds default as in `RecordingsQuery`. */
+export interface RecordingGapsQuery extends RecordingsQuery {
+  /** cameras to check; empty or left out means all of them */
+  cameras?: readonly string[];
+  /**
+   * Step size in seconds that Frigate checks the range in. Rounded down to whole seconds with a
+   * minimum of 1. Left out, zero or less uses Frigate's default of 30.
+   */
+  scale?: number;
 }
 
 export interface SnapshotOptions {
@@ -236,6 +247,18 @@ function ts(t: TimeInput): string {
   const n = typeof t === 'number' ? t : toTimestamp(t);
   if (n === null || !Number.isFinite(n)) throw new TypeError('frigate: invalid time');
   return String(n);
+}
+
+// Both bounds are always sent: Frigate's own defaults are fixed when the server starts, so it would
+// leave out anything newer.
+function recordingWindow(q: RecordingsQuery): Query {
+  const before = q.before === undefined ? Date.now() / 1000 : Number(ts(q.before));
+  const after = q.after === undefined ? before - 3600 : Number(ts(q.after));
+  return { after: String(after), before: String(before) };
+}
+
+function recordingCameras(cameras: readonly string[] | undefined): string {
+  return cameras && cameras.length ? cameras.join(',') : 'all';
 }
 
 function snapshotQuery(o: SnapshotOptions | undefined, crop: boolean): Query {
@@ -912,20 +935,78 @@ export class FrigateClient {
 
   // Recordings
 
-  /** Recording segments of one camera. Defaults to the last hour. */
+  /**
+   * Recording segments of one camera that overlap the range, oldest first. Defaults to the last hour.
+   * A very long range can go over `maxResponseSize`; ask for it in pieces.
+   */
   async recordings(camera: string, q: RecordingsQuery = {}, opts: CallOptions = {}): Promise<Recording[]> {
-    // Frigate's own defaults are fixed when the server starts, so it would leave out anything newer.
-    // Send both bounds: the last hour unless the caller says otherwise.
-    const before = q.before === undefined ? Date.now() / 1000 : ts(q.before);
-    const after = q.after === undefined ? Number(before) - 3600 : ts(q.after);
-    const query: Query = { after, before };
-    const list = await this.getJSON<unknown[]>(`/${enc(camera)}/recordings`, query, opts);
-    return (Array.isArray(list) ? list : []).map((r) => normalizeEvent<Recording>(r));
+    const list = await this.getJSON<unknown[]>(`/${enc(camera)}/recordings`, recordingWindow(q), opts);
+    return (Array.isArray(list) ? list : []).map((r) => {
+      const rec = normalizeEvent<Recording>(r);
+      if (rec.motion_heatmap === null) delete rec.motion_heatmap;
+      return rec;
+    });
   }
 
-  /** URL of an MP4 of a camera's recordings between two times. */
+  /**
+   * Hours with recordings for one camera, grouped by day, newest first (a DST change in the range can
+   * put days out of order). `timezone` is an IANA name
+   * such as `Europe/Berlin`; left out means UTC.
+   */
+  async recordingsSummary(camera: string, timezone?: string, opts: CallOptions = {}): Promise<RecordingSummaryDay[]> {
+    const list = await this.getJSON<unknown>(`/${enc(camera)}/recordings/summary`, { timezone: timezone || 'utc' }, opts);
+    return Array.isArray(list) ? (list as RecordingSummaryDay[]) : [];
+  }
+
+  /**
+   * Days (YYYY-MM-DD, oldest first) that have recordings on any of `cameras`, or on any camera when
+   * it is empty or left out. `timezone` is an IANA name; left out means UTC.
+   */
+  async recordingDays(cameras?: readonly string[], timezone?: string, opts: CallOptions = {}): Promise<string[]> {
+    const query: Query = { cameras: recordingCameras(cameras), timezone: timezone || 'utc' };
+    const m = await this.getJSON<unknown>('/recordings/summary', query, opts);
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return [];
+    return Object.entries(m as Record<string, unknown>)
+      .filter(([, has]) => has === true)
+      .map(([d]) => d)
+      .sort();
+  }
+
+  /**
+   * Time ranges where none of the cameras recorded. Frigate walks the range in steps of `scale`
+   * seconds, so gap edges fall on those steps and are cut to whole seconds; the first gap can start
+   * just before `after` and the last can end just before `before`. Frigate treats a bound of 0 as not
+   * set. A long range at a small scale is slow on the server. Needs Frigate 0.17 or newer.
+   */
+  async recordingGaps(q: RecordingGapsQuery = {}, opts: CallOptions = {}): Promise<RecordingGap[]> {
+    const query: Query = { ...recordingWindow(q), cameras: recordingCameras(q.cameras) };
+    if (q.scale !== undefined && Number.isFinite(q.scale) && q.scale > 0) {
+      query.scale = Math.max(1, Math.floor(Math.min(q.scale, 2147483647)));
+    }
+    const list = await this.getJSON<unknown>('/recordings/unavailable', query, opts);
+    return Array.isArray(list) ? (list as RecordingGap[]) : [];
+  }
+
+  /**
+   * URL of an MP4 of a camera's recordings between two times. `end` should be after `start`;
+   * `recordingClip` checks that, this does not.
+   */
   recordingClipURL(camera: string, start: TimeInput, end: TimeInput): string {
     return this.url(`/${enc(camera)}/start/${ts(start)}/end/${ts(end)}/clip.mp4`);
+  }
+
+  /**
+   * An MP4 of a camera's recordings between two times, as a response; read `body` as a stream or call
+   * `arrayBuffer()`. Not capped by `maxResponseSize`. Frigate answers 400 when nothing was recorded in
+   * the range. The stream is copied without re-encoding, so the clip starts at the keyframe at or
+   * before `start` and can run a little long. Frigate starts sending before the clip is done, so a
+   * failure part way through shows up as a short file rather than an error.
+   */
+  async recordingClip(camera: string, start: TimeInput, end: TimeInput, opts: CallOptions = {}): Promise<ResponseLike> {
+    const s = ts(start);
+    const e = ts(end);
+    if (!(Number(e) > Number(s))) throw new TypeError('frigate: recordingClip needs an end after the start');
+    return this.request('GET', `/${enc(camera)}/start/${s}/end/${e}/clip.mp4`, { signal: opts.signal });
   }
 
   // Media

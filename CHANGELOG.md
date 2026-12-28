@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0
+
+Added:
+
+- `recordingsSummary(camera, timezone?)`: recorded hours per day for one camera, newest first.
+- `recordingDays(cameras?, timezone?)`: the days that have recordings, on some cameras or all of them.
+- `recordingGaps({ cameras, after, before, scale })`: time ranges where nothing was recorded. Needs Frigate 0.17
+  or newer. `scale` is rounded down to whole seconds with a minimum of 1.
+- `recordingClip(camera, start, end)`: an MP4 of any time range as a response you can stream. Not capped by
+  `maxResponseSize`. It throws a `TypeError` before sending when `end` isn't after `start`.
+- Types `RecordingSummaryDay`, `RecordingSummaryHour`, `RecordingGap` and `RecordingGapsQuery`.
+
+Changed:
+
+- `recordings` leaves out `motion_heatmap` when Frigate sends it as null.
+
+CI:
+
+- The real-Frigate run covers segments, the summary, days, gaps and a clip, using a fixed 1970 window for the
+  empty cases.
+
 ## 0.3.1
 
 Added:

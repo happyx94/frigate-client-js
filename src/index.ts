@@ -21,6 +21,7 @@ export {
   type EventsQuery,
   type ReviewsQuery,
   type RecordingsQuery,
+  type RecordingGapsQuery,
   type SnapshotOptions,
   type CreateEventOptions,
 } from './client.js';

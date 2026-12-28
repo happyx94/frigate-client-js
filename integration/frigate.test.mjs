@@ -95,12 +95,59 @@ test('manual event lifecycle', { skip }, async () => {
 
 test('recordings', { skip }, async () => {
   const c = new FrigateClient(url);
+  // The test camera records 10 second segments; wait for a few to land.
   const recs = await until(async () => {
     const r = await c.recordings('test_cam');
-    return r.length ? r : null;
-  }, 120000);
-  assert.equal(typeof recs[0].start_time, 'number');
-  assert.ok(recs[0].end_time > recs[0].start_time);
+    return r.length >= 2 ? r : null;
+  }, 180000);
+  for (const [i, r] of recs.entries()) {
+    assert.ok(r.id && r.start_time > 0 && r.end_time > r.start_time && r.duration > 0, JSON.stringify(r));
+    if (i > 0) assert.ok(r.start_time >= recs[i - 1].start_time, 'oldest first');
+  }
+  const first = recs[0];
+  const last = recs[recs.length - 1];
+
+  // Nothing was recorded in 1970.
+  assert.deepEqual(await c.recordings('test_cam', { after: 1000, before: 4600 }), []);
+
+  // A new segment can land just after midnight UTC, so the newest day may be the next one.
+  const dayOf = (t) => new Date(t * 1000).toISOString().slice(0, 10);
+  const isToday = (d) => d === dayOf(last.start_time) || d === dayOf(last.start_time + 86400);
+  const days = await c.recordingsSummary('test_cam');
+  assert.ok(days.length && isToday(days[0].day), JSON.stringify(days));
+  assert.ok(days[0].hours.length && days[0].hours[0].duration > 0);
+  const all = await c.recordingDays();
+  assert.ok(all.length && isToday(all[all.length - 1]), JSON.stringify(all));
+  const cam = await c.recordingDays(['test_cam'], 'UTC');
+  assert.ok(cam.length && isToday(cam[cam.length - 1]), JSON.stringify(cam));
+  assert.deepEqual(await c.recordingDays(['no_such_cam']), []);
+
+  // The 1970 hour is one gap; the span of the segments themselves is mostly covered.
+  assert.deepEqual(await c.recordingGaps({ cameras: ['test_cam'], after: 1000, before: 4600 }), [
+    { start_time: 1000, end_time: 4600 },
+  ]);
+  const covered = await c.recordingGaps({ after: first.start_time, before: last.end_time, scale: 5 });
+  const missing = covered.reduce((n, g) => n + g.end_time - g.start_time, 0);
+  assert.ok(missing <= (last.end_time - first.start_time) / 2, JSON.stringify(covered));
+
+  // A clip of the last two segments is a fragmented MP4. Read only the start of it.
+  const res = await c.recordingClip('test_cam', recs[recs.length - 2].start_time, last.end_time);
+  const reader = res.body.getReader();
+  let head = new Uint8Array(0);
+  while (head.length < 1024) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const next = new Uint8Array(head.length + value.length);
+    next.set(head);
+    next.set(value, head.length);
+    head = next;
+  }
+  await reader.cancel();
+  assert.ok(head.length >= 1024, `clip ${head.length} bytes`);
+  assert.equal(new TextDecoder().decode(head.slice(4, 8)), 'ftyp');
+
+  // Nothing recorded gives a 400.
+  await assert.rejects(c.recordingClip('test_cam', 1000, 1010), (e) => e.status === 400);
 });
 
 test('auth port: 401, login on demand, token reuse', { skip: authURL ? false : 'FRIGATE_AUTH_URL not set' }, async () => {
