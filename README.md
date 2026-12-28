@@ -78,7 +78,7 @@ const res = await frigate.exportVideo(exp); // read res.body as a stream
 await frigate.deleteExport(id);
 ```
 
-`waitForExport` throws a `TimeoutError` when `timeoutMs` runs out, an `ExportFailedError` when Frigate 0.18
+`waitForExport` throws an `ExportTimeoutError` when `timeoutMs` runs out, an `ExportFailedError` when Frigate 0.18
 reports the job failed, and stops when `signal` aborts. Renaming and deleting need an admin. Frigate 0.18 moved
 timelapse, delete and the export jobs to new endpoints; the client falls back to the older ones by itself.
 

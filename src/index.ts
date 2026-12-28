@@ -3,7 +3,7 @@ export {
   FrigateError,
   TooLargeError,
   ExportFailedError,
-  TimeoutError,
+  ExportTimeoutError,
   isNotFound,
   DEFAULT_COOKIE_NAME,
   DEFAULT_MAX_RESPONSE_SIZE,

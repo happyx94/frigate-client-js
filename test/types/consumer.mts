@@ -68,7 +68,7 @@ void cookieHeaders;
 new FrigateClient('https://nvr.example.com:8971', { fetch, tokenTransport: 'jwt' });
 
 // Exports.
-import { ExportFailedError, TimeoutError, type Export, type ExportJob, type ExportOptions, type ResponseLike, type WaitOptions } from 'frigate-client';
+import { ExportFailedError, ExportTimeoutError, type Export, type ExportJob, type ExportOptions, type ResponseLike, type WaitOptions } from 'frigate-client';
 const exportOpts: ExportOptions = { name: 'Porch', timelapse: true };
 const waitOpts: WaitOptions = { intervalMs: 500, timeoutMs: 60_000, signal: AbortSignal.timeout(90_000) };
 const exportId: string = await cookieClient.startExport('front_door', new Date(Date.now() - 60_000), new Date(), exportOpts);
@@ -79,7 +79,7 @@ const videoURL: string = cookieClient.exportVideoURL(done);
 try {
   await cookieClient.deleteExport(done.id);
 } catch (e) {
-  if (e instanceof ExportFailedError) console.log(e.id, e.status);
-  if (e instanceof TimeoutError) console.log(e.message);
+  if (e instanceof ExportFailedError) console.log(e.id, e.status, e.serverMessage);
+  if (e instanceof ExportTimeoutError) console.log(e.id, e.message);
 }
 void [job.status, video, videoURL];

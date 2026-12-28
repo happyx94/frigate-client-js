@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FrigateClient, FrigateError, ExportFailedError, TimeoutError, isNotFound } from 'frigate-client';
+import { FrigateClient, FrigateError, ExportFailedError, ExportTimeoutError, isNotFound } from 'frigate-client';
 
 const json = (v, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
 
@@ -124,8 +124,8 @@ test('waitForExport times out and stops on abort', async () => {
     'GET /api/exports/cam_old': missing,
   });
   const c = new FrigateClient('http://f', { fetch });
-  await assert.rejects(c.waitForExport('cam_s', { intervalMs: 5, timeoutMs: 100 }), TimeoutError);
-  await assert.rejects(c.waitForExport('cam_old', { intervalMs: 5, timeoutMs: 100 }), TimeoutError);
+  await assert.rejects(c.waitForExport('cam_s', { intervalMs: 5, timeoutMs: 100 }), ExportTimeoutError);
+  await assert.rejects(c.waitForExport('cam_old', { intervalMs: 5, timeoutMs: 100 }), ExportTimeoutError);
 
   const ac = new AbortController();
   const p = c.waitForExport('cam_s', { intervalMs: 60000, signal: ac.signal });
@@ -134,6 +134,38 @@ test('waitForExport times out and stops on abort', async () => {
   await assert.rejects(p, /stop/);
   assert.ok(Date.now() - t0 < 5000);
   assert.ok(calls.length > 2);
+});
+
+test('waitForExport ends when 0.18 knows neither the export nor a job', async () => {
+  const { fetch } = fake({
+    'GET /api/exports/cam_gone': missing,
+    'GET /api/jobs/export/cam_gone': () => json({ success: false, message: 'Job not found' }, 404),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  await assert.rejects(c.waitForExport('cam_gone', { intervalMs: 5 }), (e) => isNotFound(e) && /Export not found/.test(e.message));
+});
+
+test('waitForExport timeout cuts off a poll that hangs', async () => {
+  // Answers only when the request is aborted, like a server that never replies.
+  const hang = (_u, init) =>
+    new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+  const { fetch } = fake({ 'GET /api/exports/cam_h': hang });
+  const c = new FrigateClient('http://f', { fetch });
+  const t0 = Date.now();
+  await assert.rejects(c.waitForExport('cam_h', { timeoutMs: 50 }), (e) => e instanceof ExportTimeoutError && e.id === 'cam_h');
+  assert.ok(Date.now() - t0 < 5000);
+
+  // The caller's signal still works alongside a timeout.
+  const ac = new AbortController();
+  const p = c.waitForExport('cam_h', { timeoutMs: 60000, signal: ac.signal });
+  setTimeout(() => ac.abort(new Error('stop')), 20);
+  await assert.rejects(p, /stop/);
+});
+
+test('ExportFailedError keeps the server message', () => {
+  const e = new ExportFailedError('x', 'failed', 'ffmpeg exited');
+  assert.equal(e.serverMessage, 'ffmpeg exited');
+  assert.equal(new ExportFailedError('x', 'cancelled').serverMessage, undefined);
 });
 
 test('renameExport picks the form by version', async () => {
@@ -149,6 +181,7 @@ test('renameExport picks the form by version', async () => {
   version = '0.15.2-abc';
   await c.renameExport('cam_1', 'New name');
   assert.equal(calls[3].path, '/api/export/cam_1/New%20name');
+  await assert.rejects(c.renameExport('cam_1', 'a/b'), TypeError);
   await assert.rejects(c.renameExport('cam_1', ''), TypeError);
 });
 

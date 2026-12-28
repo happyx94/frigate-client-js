@@ -240,19 +240,24 @@ export interface WaitOptions extends CallOptions {
 export class ExportFailedError extends Error {
   readonly id: string;
   readonly status: string;
+  /** Frigate's error message, when it gave one */
+  readonly serverMessage?: string;
   constructor(id: string, status: string, message?: string | null) {
     super(`frigate: export ${id} ${status}${message ? `: ${message}` : ''}`);
     this.name = 'ExportFailedError';
     this.id = id;
     this.status = status;
+    if (message) this.serverMessage = message;
   }
 }
 
 /** Thrown by `waitForExport` when `timeoutMs` runs out. */
-export class TimeoutError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'TimeoutError';
+export class ExportTimeoutError extends Error {
+  readonly id: string;
+  constructor(id: string, timeoutMs: number) {
+    super(`frigate: export ${id} was not done after ${timeoutMs} ms`);
+    this.name = 'ExportTimeoutError';
+    this.id = id;
   }
 }
 
@@ -299,6 +304,20 @@ function inRange(n: number): boolean {
 }
 
 // Frigate's own 404 for a route it doesn't have, as opposed to one of its JSON answers.
+/** A 404 that Frigate sent with its own message, as opposed to the framework's bare one for a missing route. */
+function isFrigateNotFound(err: unknown): boolean {
+  if (!(err instanceof FrigateError) || err.status !== 404) return false;
+  try {
+    const j = JSON.parse(err.body) as { message?: unknown };
+    return typeof j.message === 'string' && j.message !== '' && j.message !== 'Not Found';
+  } catch {
+    return false;
+  }
+}
+
+type ControllerLike = { readonly signal: SignalLike; abort(reason?: unknown): void };
+const Controller = (globalThis as unknown as { AbortController?: new () => ControllerLike }).AbortController;
+
 function isMissingRoute(err: unknown): boolean {
   if (!(err instanceof FrigateError) || err.status !== 404) return false;
   try {
@@ -1184,14 +1203,36 @@ export class FrigateClient {
   }
 
   /**
-   * Polls until the export is done and returns it. Stop it with `signal`, or set `timeoutMs` to get a
-   * TimeoutError. On Frigate 0.18 a failed or cancelled job throws an ExportFailedError; older servers
-   * drop a failed export, so the wait runs until the timeout or the signal.
+   * Polls until the export is done and returns it. Stop it with `signal`, or set `timeoutMs` to get an
+   * ExportTimeoutError; the timeout also cuts off a poll that hangs. On Frigate 0.18 a failed or
+   * cancelled job throws an ExportFailedError, and an ID with neither an export nor a job throws the
+   * 404. Older servers drop a failed export, so the wait runs until the timeout or the signal.
    */
   async waitForExport(id: string, o: WaitOptions = {}): Promise<Export> {
     const interval = o.intervalMs !== undefined && o.intervalMs > 0 ? o.intervalMs : 1000;
-    const deadline = o.timeoutMs !== undefined && o.timeoutMs >= 0 ? Date.now() + o.timeoutMs : Infinity;
-    const opts = { signal: o.signal };
+    const limit = o.timeoutMs !== undefined && o.timeoutMs >= 0 ? o.timeoutMs : undefined;
+    if (limit === undefined || !Controller) return this.#pollExport(id, interval, limit, o.signal);
+    const timeout = new ExportTimeoutError(id, limit);
+    const ctl = new Controller();
+    const outer = o.signal as SignalLike | undefined;
+    const forward = (): void => ctl.abort(outer?.reason);
+    if (outer?.aborted) forward();
+    else if (typeof outer?.addEventListener === 'function') outer.addEventListener('abort', forward, { once: true });
+    const timer = timers.setTimeout(() => ctl.abort(timeout), limit);
+    try {
+      return await this.#pollExport(id, interval, limit, ctl.signal as AbortSignalLike);
+    } catch (err) {
+      if (ctl.signal.aborted && ctl.signal.reason === timeout) throw timeout;
+      throw err;
+    } finally {
+      timers.clearTimeout(timer);
+      if (typeof outer?.removeEventListener === 'function') outer.removeEventListener('abort', forward);
+    }
+  }
+
+  async #pollExport(id: string, interval: number, limit: number | undefined, signal: AbortSignalLike | undefined): Promise<Export> {
+    const deadline = limit === undefined ? Infinity : Date.now() + limit;
+    const opts = { signal };
     for (;;) {
       try {
         const e = await this.export(id, opts);
@@ -1204,13 +1245,15 @@ export class FrigateClient {
           job = await this.exportJob(id, opts);
         } catch (jerr) {
           if (!isNotFound(jerr)) throw jerr;
+          // 0.18 knows neither the export nor a job: a wrong ID, or a job that ended a while ago.
+          if (isFrigateNotFound(jerr)) throw err;
         }
         if (job?.status === 'failed' || job?.status === 'cancelled') throw new ExportFailedError(id, job.status, job.error_message);
         if (job?.status === 'success') throw err; // finished, then deleted
       }
       const left = deadline - Date.now();
-      if (left <= 0) throw new TimeoutError(`frigate: export ${id} was not done after ${o.timeoutMs} ms`);
-      await sleep(Math.min(interval, left), o.signal);
+      if (left <= 0) throw new ExportTimeoutError(id, limit ?? 0);
+      await sleep(Math.min(interval, left), signal);
     }
   }
 
@@ -1226,6 +1269,7 @@ export class FrigateClient {
     } catch {
       /* assume a current server */
     }
+    if (old && name.includes('/')) throw new TypeError("frigate: this Frigate version can't take a / in an export name");
     if (old) await this.#action('PATCH', `/export/${enc(id)}/${enc(name)}`, undefined, opts);
     else await this.#action('PATCH', `/export/${enc(id)}/rename`, { name }, opts);
   }

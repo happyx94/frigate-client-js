@@ -156,7 +156,7 @@ test('recordings', { skip }, async () => {
   await assert.rejects(c.recordingClip('test_cam', 1000, 1010), (e) => e.status === 400);
 });
 
-test('exports: start, wait, list, download, rename, delete', { skip: authURL ? false : 'FRIGATE_AUTH_URL not set' }, async () => {
+test('exports: start, wait, list, download, rename, delete', { skip: url && authURL ? false : 'FRIGATE_URL or FRIGATE_AUTH_URL not set' }, async () => {
   // The internal port acts as admin, which renaming and deleting need.
   const admin = new FrigateClient(url);
   const proxy = proxySecret ? { secret: proxySecret } : undefined;

@@ -5,13 +5,14 @@
 Added:
 
 - Exports: `startExport` exports a camera's footage between two times, optionally from the preview footage or as a
-  25x timelapse. `waitForExport` polls until the file is ready, with `timeoutMs` and `signal`. `exports` and
-  `export` read them, `exportVideo` streams the MP4 (not capped) and `exportVideoURL` links to it. `renameExport`
-  and `deleteExport` need an admin. `exportJob` reads a queued export's progress on Frigate 0.18.
+  25x timelapse. `waitForExport` polls until the file is ready, with `timeoutMs` (which also cuts off a hung poll)
+  and `signal`; on 0.18 an ID with neither an export nor a job throws the 404. `exports` and `export` read them,
+  `exportVideo` streams the MP4 (not capped) and `exportVideoURL` links to it. `renameExport` and `deleteExport`
+  need an admin. `exportJob` reads a queued export's progress on Frigate 0.18.
 - Works with the 0.18 endpoints and the older ones: timelapse falls back to the old playback option, delete to the
   old per-export DELETE, and rename checks the version for 0.15's form.
 - Export reads skip the 5 second cache Frigate's nginx keeps for API answers.
-- `ExportFailedError`, `TimeoutError`, and the `Export`, `ExportJob`, `ExportOptions` and `WaitOptions` types.
+- `ExportFailedError`, `ExportTimeoutError`, and the `Export`, `ExportJob`, `ExportOptions` and `WaitOptions` types.
 
 Changed:
 
