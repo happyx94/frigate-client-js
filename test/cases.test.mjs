@@ -320,7 +320,8 @@ test('export thumbnail and case archive', async () => {
   assert.equal(c.exportThumbnailURL({ thumb_path: '/media/frigate/clips/../../etc/x.webp' }), 'http://f/clips/export/x.webp');
   assert.equal(c.exportThumbnailURL({ thumb_path: '/media/frigate/clips/./export//y.jpg' }), 'http://f/clips/export/y.jpg');
   // Whatever the path, the URL stays in the export thumbnail folder.
-  for (const p of ['/media/frigate/clips/..', '/media/frigate/clips/', '/media/frigate/clips']) {
+  assert.equal(c.exportThumbnailURL({ thumb_path: '/media/frigate/clips/..' }), undefined);
+  for (const p of ['/media/frigate/clips/', '/media/frigate/clips']) {
     const u = c.exportThumbnailURL({ thumb_path: p });
     assert.ok(u === undefined || /^http:\/\/f\/clips\/export\/[^/]+$/.test(u), `${p} -> ${u}`);
   }

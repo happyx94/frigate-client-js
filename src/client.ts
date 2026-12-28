@@ -443,8 +443,8 @@ function exportThumbPath(e: Pick<Export, 'thumb_path'>): string | undefined {
     const rest = cleanPath(raw.slice(media.length - 1));
     if (rest.startsWith('/clips/')) return rest.split('/').map(enc).join('/');
   }
-  const base = cleanPath(raw).split('/').pop() ?? '';
-  if (!base) return undefined;
+  const base = raw.replace(/\/+$/, '').split('/').pop() ?? '';
+  if (!base || base === '.' || base === '..') return undefined;
   return '/clips/export/' + enc(base);
 }
 
