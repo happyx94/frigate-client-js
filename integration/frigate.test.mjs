@@ -315,18 +315,22 @@ test('export cases: cases, batch, move, archive, bulk delete', { skip: url && au
     assert.ok(inCase.size === 2 && inCase.has(first));
     await admin.assignExports(null, [first]);
     assert.ok((await ids({ caseId: EXPORTS_UNASSIGNED })).has(first));
-    await assert.rejects(admin.assignExports('no_such_case', [first]), (e) => isNotFound(e));
+    await assert.rejects(admin.assignExports('no_such_case', [first]), (e) => isNotFound(e) && !(e instanceof UnsupportedError));
+
+    // Deleting a case keeps its exports unless asked; they belong to no case after.
+    const second = res.export_ids[1];
+    await admin.deleteExportCase(res.export_case_id);
+    await assert.rejects(viewer.exportCase(res.export_case_id), (err) => isNotFound(err));
+    assert.equal((await viewer.export(second)).case_id, null);
+    assert.ok((await ids({ caseId: EXPORTS_UNASSIGNED })).has(second));
 
     // Bulk delete is all or nothing.
     await assert.rejects(viewer.deleteExports(res.export_ids), forbidden);
-    await assert.rejects(admin.deleteExports([first, 'no_such_export']), (e) => isNotFound(e));
+    await assert.rejects(admin.deleteExports([first, 'no_such_export']), (e) => isNotFound(e) && !(e instanceof UnsupportedError));
     await viewer.export(first);
     await admin.deleteExports(res.export_ids);
     for (const x of res.export_ids) await assert.rejects(viewer.export(x), (err) => isNotFound(err));
 
-    // Deleting a case keeps its exports unless asked.
-    await admin.deleteExportCase(res.export_case_id);
-    await assert.rejects(viewer.exportCase(res.export_case_id), (err) => isNotFound(err));
     await admin.deleteExportCase(kase.id, true);
     await assert.rejects(viewer.export(id), (err) => isNotFound(err));
     cases.length = 0;

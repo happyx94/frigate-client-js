@@ -9,11 +9,11 @@ Added:
   `exportCaseArchive` / `exportCaseArchiveURL` for a zip of every finished export in a case. Exports have a
   `case_id`, and `startExport` takes a `caseId` to start an export straight into a case.
 - `startExports` queues up to 50 exports in one call, each with its own camera and range, optionally into a new or
-  existing case, and returns a result per item.
+  existing case, and returns a result per item. Filing into an existing case needs an admin.
 - `findExports` filters by case (or no case), cameras and date. Older servers ignore the filters, so it also
   filters on the client.
 - `deleteExports` deletes several exports at once; on 0.18 it is all or nothing. Older servers get one DELETE per
-  export.
+  export. Repeated IDs are sent once, here and in `assignExports`.
 - `exportJobs` lists queued and running exports. `ExportJob` gains the case and the requested range.
 - `exportThumbnail` and `exportThumbnailURL` for an export's preview image.
 - `UnsupportedError`, thrown by the 0.18 only calls on older servers instead of a bare 404 or 405.

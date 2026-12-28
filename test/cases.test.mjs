@@ -163,12 +163,15 @@ test('0.18 calls throw UnsupportedError on older servers', async () => {
     c.assignExports('c1', ['a']),
     c.deleteExportCase('c1'),
     c.exportCaseArchive('c1'),
+    c.updateExportCase('c1', { name: 'x' }),
   ];
   for (const [i, p] of calls.entries()) {
     await assert.rejects(p, (e) => e instanceof UnsupportedError && /Frigate 0\.18/.test(e.message), `call ${i}`);
   }
   const err = await c.exportCases().catch((e) => e);
   assert.ok(err.cause instanceof FrigateError && err.cause.status === 404);
+  // It never reads as a plain not found.
+  assert.equal(isNotFound(err), false);
 });
 
 test('deleteExports falls back to one DELETE each and stops at the first failure', async () => {
@@ -192,6 +195,15 @@ test('deleteExports on 0.18 is one call', async () => {
   await c.deleteExports(['a', 'b']);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].body, { ids: ['a', 'b'] });
+});
+
+test('repeated IDs are sent once, in order', async () => {
+  const { fetch, calls } = fake({}, () => ({ success: true }));
+  const c = new FrigateClient('http://f', { fetch });
+  await c.deleteExports(['b', 'a', 'b', 'a']);
+  await c.assignExports('c1', ['x', 'x', 'y']);
+  assert.deepEqual(calls[0].body, { ids: ['b', 'a'] });
+  assert.deepEqual(calls[1].body, { ids: ['x', 'y'], export_case_id: 'c1' });
 });
 
 test('exportJobs lists active jobs', async () => {
@@ -262,6 +274,10 @@ test('startExports sends the batch and returns the results', async () => {
   assert.equal(calls[1].body.export_case_id, 'c1');
   assert.equal(calls[1].body.new_case_name, undefined);
 
+  // Exactly the limit goes through.
+  await c.startExports(Array.from({ length: MAX_BATCH_EXPORTS }, () => ({ camera: 'cam', start: 100, end: 200 })));
+  assert.equal(calls[2].body.items.length, MAX_BATCH_EXPORTS);
+
   const n = calls.length;
   for (const bad of [
     [],
@@ -273,6 +289,7 @@ test('startExports sends the batch and returns the results', async () => {
   ]) {
     await assert.rejects(c.startExports(bad), TypeError);
   }
+  await assert.rejects(c.startExports([{ camera: 'cam', start: 0, end: 100 }]), /startExports item 0/);
   assert.equal(calls.length, n);
 });
 
@@ -290,6 +307,7 @@ test('export thumbnail and case archive', async () => {
   const { fetch, calls } = fake({
     'GET /clips/export/cam_ab12cd.webp': () => new Response('RIFF0000WEBP'),
     'GET /api/cases/c1/download': () => new Response('PK\x03\x04zip'),
+    'GET /api/cases/empty/download': () => json({ success: false, message: 'No exports available' }, 404),
   });
   const c = new FrigateClient('http://f', { fetch });
   const e = exp('cam_ab12cd');
@@ -300,6 +318,12 @@ test('export thumbnail and case archive', async () => {
   // A path outside the media root still maps to the export thumbnail folder.
   assert.equal(c.exportThumbnailURL({ thumb_path: '/elsewhere/x.webp' }), 'http://f/clips/export/x.webp');
   assert.equal(c.exportThumbnailURL({ thumb_path: '/media/frigate/clips/../../etc/x.webp' }), 'http://f/clips/export/x.webp');
+  assert.equal(c.exportThumbnailURL({ thumb_path: '/media/frigate/clips/./export//y.jpg' }), 'http://f/clips/export/y.jpg');
+  // Whatever the path, the URL stays in the export thumbnail folder.
+  for (const p of ['/media/frigate/clips/..', '/media/frigate/clips/', '/media/frigate/clips']) {
+    const u = c.exportThumbnailURL({ thumb_path: p });
+    assert.ok(u === undefined || /^http:\/\/f\/clips\/export\/[^/]+$/.test(u), `${p} -> ${u}`);
+  }
   assert.equal(c.exportThumbnailURL({ thumb_path: '' }), undefined);
   assert.equal(c.exportThumbnailURL({}), undefined);
   await assert.rejects(c.exportThumbnail({ id: 'n', thumb_path: '' }), TypeError);
@@ -311,4 +335,6 @@ test('export thumbnail and case archive', async () => {
   assert.equal(c.exportCaseArchiveURL('c1'), 'http://f/api/cases/c1/download');
   const res = await c.exportCaseArchive('c1');
   assert.ok((await res.text()).startsWith('PK\x03\x04'));
+  // A case with nothing finished is Frigate's own 404, not an old server.
+  await assert.rejects(c.exportCaseArchive('empty'), (err) => isNotFound(err) && !(err instanceof UnsupportedError));
 });

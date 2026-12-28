@@ -102,11 +102,11 @@ const mine = await frigate.findExports({ caseId: res.export_case_id! });
 ```
 
 `exportCases`, `exportCase`, `createExportCase`, `updateExportCase` and `deleteExportCase` manage cases,
-`assignExports` moves exports in or out of one, `deleteExports` deletes several at once, `exportJobs` lists queued
-and running exports and `exportThumbnail` fetches an export's preview image. Each export has a `case_id`. Changing
-cases and deleting need an admin; any user can start a batch into a new case. On older servers these calls throw an
+`assignExports` moves exports in or out of one, `deleteExports` deletes several at once and `exportJobs` lists
+queued and running exports. Each export has a `case_id`. Changing cases, filing exports into an existing case and
+deleting need an admin; any user can start a batch into a new case. On older servers these calls throw an
 `UnsupportedError`, except `deleteExports`, which deletes one export at a time there, and `findExports`, which
-filters on the client.
+filters on the client. `exportThumbnail` fetches an export's preview image on any version.
 
 ## Auth
 

@@ -227,8 +227,8 @@ export interface ExportOptions {
    */
   timelapse?: boolean;
   /**
-   * Put the export in an existing export case. Needs Frigate 0.18; older servers would drop it, so
-   * `startExport` throws an UnsupportedError there instead.
+   * Put the export in an existing export case. Frigate allows this for admins only. Needs Frigate
+   * 0.18; older servers would drop it, so `startExport` throws an UnsupportedError there instead.
    */
   caseId?: string;
 }
@@ -400,9 +400,23 @@ function orUnsupported(feature: string, err: unknown): unknown {
   return err;
 }
 
-function checkIDs(fn: string, ids: readonly string[]): void {
+// Checks the IDs and drops repeats, keeping the order. Frigate compares how many exports it found
+// with how many IDs it got, so a repeated ID would read as a missing one.
+function uniqueIDs(fn: string, ids: readonly string[]): string[] {
   if (!Array.isArray(ids) || ids.length === 0) throw new TypeError(`frigate: ${fn} needs at least one ID`);
   if (ids.some((id) => typeof id !== 'string' || !id)) throw new TypeError(`frigate: ${fn} got an empty ID`);
+  return [...new Set(ids)];
+}
+
+// Like path.Clean for an absolute path: drops empty and "." parts and resolves "..".
+function cleanPath(p: string): string {
+  const out: string[] = [];
+  for (const part of p.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') out.pop();
+    else out.push(part);
+  }
+  return '/' + out.join('/');
 }
 
 const casePath = (id: string): string => `/cases/${enc(id)}`;
@@ -422,14 +436,15 @@ function normalizeExport(raw: unknown): Export {
 
 // The path nginx serves an export's thumbnail under, from its path on the Frigate host.
 function exportThumbPath(e: Pick<Export, 'thumb_path'>): string | undefined {
-  const p = typeof e.thumb_path === 'string' ? e.thumb_path : '';
-  const media = '/media/frigate';
-  if (p.startsWith(media)) {
-    const rest = p.slice(media.length);
-    if (rest.startsWith('/clips/') && !rest.includes('/../')) return rest.split('/').map(enc).join('/');
+  const raw = typeof e.thumb_path === 'string' ? e.thumb_path : '';
+  if (!raw) return undefined;
+  const media = '/media/frigate/';
+  if (raw.startsWith(media)) {
+    const rest = cleanPath(raw.slice(media.length - 1));
+    if (rest.startsWith('/clips/')) return rest.split('/').map(enc).join('/');
   }
-  const base = p.replace(/\/+$/, '').split('/').pop() ?? '';
-  if (!base || base === '.' || base === '..') return undefined;
+  const base = cleanPath(raw).split('/').pop() ?? '';
+  if (!base) return undefined;
   return '/clips/export/' + enc(base);
 }
 
@@ -1368,7 +1383,7 @@ export class FrigateClient {
 
   /**
    * Queues up to `MAX_BATCH_EXPORTS` exports in one call, each with its own camera and range, and can
-   * file them all in one case. Items Frigate can't export, such as a range with nothing recorded, fail
+   * file them all in one case (an existing case needs an admin, a new one doesn't). Items Frigate can't export, such as a range with nothing recorded, fail
    * on their own and the rest go ahead; see each item's result. Frigate answers 400 when no item could
    * be queued and 503 when its export queue has no room for the whole batch. Items are checked like
    * `startExport` before sending. Use `waitForExport` on each ID. Needs Frigate 0.18.
@@ -1487,20 +1502,20 @@ export class FrigateClient {
    * the rest.
    */
   async deleteExports(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
-    checkIDs('deleteExports', ids);
+    const unique = uniqueIDs('deleteExports', ids);
     try {
-      await this.#action('POST', '/exports/delete', { ids }, opts);
+      await this.#action('POST', '/exports/delete', { ids: unique }, opts);
       return;
     } catch (err) {
       // Before 0.18 each export had its own DELETE.
       if (!(err instanceof FrigateError) || err.status !== 405) throw err;
     }
-    for (const id of ids) await this.#action('DELETE', `/export/${enc(id)}`, undefined, opts);
+    for (const id of unique) await this.#action('DELETE', `/export/${enc(id)}`, undefined, opts);
   }
 
   /**
-   * URL of an export's thumbnail, a WebP served next to the API behind the same auth. Undefined when
-   * the export has no thumbnail.
+   * URL of an export's thumbnail, a WebP or JPEG image served next to the API behind the same auth.
+   * Undefined when the export has no thumbnail.
    */
   exportThumbnailURL(e: Pick<Export, 'thumb_path'>): string | undefined {
     const p = exportThumbPath(e);
@@ -1582,9 +1597,9 @@ export class FrigateClient {
    * or nothing: an unknown export or case is a 404 and nothing changes.
    */
   async assignExports(caseId: string | null, ids: readonly string[], opts: CallOptions = {}): Promise<void> {
-    checkIDs('assignExports', ids);
+    const unique = uniqueIDs('assignExports', ids);
     try {
-      await this.#action('POST', '/exports/reassign', { ids, export_case_id: caseId || null }, opts);
+      await this.#action('POST', '/exports/reassign', { ids: unique, export_case_id: caseId || null }, opts);
     } catch (err) {
       throw orUnsupported('export cases', err);
     }
