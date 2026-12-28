@@ -786,9 +786,10 @@ export class FrigateClient {
    *   A trailing `/api` is optional.
    */
   constructor(baseURL: string, options: ClientOptions = {}) {
+    // Errors here never repeat the URL, since it may hold a password or token.
     const m = /^(https?:\/\/[^/?#]+)([^?#]*)/i.exec(baseURL.trim());
-    if (!m || !m[1]) throw new TypeError(`frigate: base URL needs http:// or https:// and a host, got ${JSON.stringify(baseURL)}`);
-    if (/^https?:\/\/(?:[^@/]*@)?(?::\d*)?$/i.test(m[1])) throw new TypeError(`frigate: base URL has no host: ${JSON.stringify(baseURL)}`);
+    if (!m || !m[1]) throw new TypeError('frigate: base URL needs http:// or https:// and a host');
+    if (/^https?:\/\/(?:[^@/]*@)?(?::\d*)?$/i.test(m[1])) throw new TypeError('frigate: base URL has no host');
     if (m[1].includes('@')) throw new TypeError('frigate: put credentials in options.user and options.password, not in the URL');
     let path = (m[2] ?? '').replace(/\/+$/, '');
     if (!path.endsWith('/api')) path += '/api';

@@ -31,6 +31,17 @@ test('base URL gets /api appended once', () => {
   assert.throws(() => new FrigateClient('http://u:p@frigate:5000', { fetch: f }), /options.user/);
 });
 
+test('base URL errors never repeat the URL', () => {
+  const f = async () => new Response('');
+  for (const raw of ['nvr:hunter2@frigate:5000', 'ftp://u:hunter2@h', 'http://u:hunter2@', 'http://u:hunter2@:5000', 'hunter2']) {
+    assert.throws(() => new FrigateClient(raw, { fetch: f }), (err) => {
+      assert.ok(err instanceof TypeError);
+      assert.ok(!err.message.includes('hunter2'), `${raw} gave ${err.message}`);
+      return true;
+    });
+  }
+});
+
 test('events builds the query and decodes the list', async () => {
   const { fetch, calls } = fake({ 'GET /api/events': () => fixture('events.json') });
   const c = new FrigateClient('http://frigate:5000', { fetch });
