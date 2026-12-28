@@ -4,6 +4,9 @@ export {
   TooLargeError,
   ExportFailedError,
   ExportTimeoutError,
+  UnsupportedError,
+  EXPORTS_UNASSIGNED,
+  MAX_BATCH_EXPORTS,
   isNotFound,
   DEFAULT_COOKIE_NAME,
   DEFAULT_MAX_RESPONSE_SIZE,
@@ -28,6 +31,10 @@ export {
   type CreateEventOptions,
   type ExportOptions,
   type WaitOptions,
+  type ExportsQuery,
+  type ExportCaseUpdate,
+  type BatchExportItem,
+  type BatchExportOptions,
 } from './client.js';
 export {
   decodeMQTT,

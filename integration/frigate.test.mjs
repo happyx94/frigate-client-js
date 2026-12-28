@@ -2,7 +2,7 @@
 // FRIGATE_URL is the unauthenticated port (5000), FRIGATE_AUTH_URL the authenticated one (8971).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FrigateClient, TooLargeError, isNotFound, inProgress } from 'frigate-client';
+import { FrigateClient, TooLargeError, UnsupportedError, EXPORTS_UNASSIGNED, isNotFound, inProgress } from 'frigate-client';
 
 const url = process.env.FRIGATE_URL;
 const authURL = process.env.FRIGATE_AUTH_URL;
@@ -214,6 +214,124 @@ test('exports: start, wait, list, download, rename, delete', { skip: url && auth
     created.length = 0;
   } finally {
     for (const x of created) await admin.deleteExport(x).catch(() => {});
+  }
+});
+
+test('export cases: cases, batch, move, archive, bulk delete', { skip: url && authURL ? false : 'FRIGATE_URL or FRIGATE_AUTH_URL not set' }, async () => {
+  const admin = new FrigateClient(url);
+  const proxy = proxySecret ? { secret: proxySecret } : undefined;
+  const viewer = new FrigateClient(authURL, { user: process.env.FRIGATE_USER, password: process.env.FRIGATE_PASSWORD, proxy });
+  const recs = await until(async () => {
+    const r = await viewer.recordings('test_cam');
+    return r.length >= 2 ? r : null;
+  }, 180000);
+  const start = recs[0].start_time;
+  const end = recs[1].end_time;
+  const wait = (id) => viewer.waitForExport(id, { intervalMs: 500, timeoutMs: 120000 });
+  const forbidden = (err) => err.status === 403;
+  const ids = async (q) => new Set((await viewer.findExports(q)).map((x) => x.id));
+  const cases = [];
+  try {
+    // Making a case needs an admin; anyone can read them.
+    await assert.rejects(viewer.createExportCase('viewer case'), forbidden);
+    const kase = await admin.createExportCase('ci case', 'made by CI');
+    cases.push(kase.id);
+    assert.ok(kase.id);
+    assert.equal(kase.name, 'ci case');
+    assert.equal(kase.description, 'made by CI');
+    assert.ok(kase.created_at > 0);
+    assert.equal((await viewer.exportCase(kase.id)).name, 'ci case');
+    await assert.rejects(viewer.exportCase('no_such_case'), (e) => isNotFound(e) && !(e instanceof UnsupportedError));
+    await admin.updateExportCase(kase.id, { name: 'ci case renamed' });
+    const listed = (await viewer.exportCases()).find((k) => k.id === kase.id);
+    assert.equal(listed?.name, 'ci case renamed');
+    assert.equal(listed?.description, 'made by CI');
+
+    // An export started straight into the case. Frigate 0.18.4 answers 500 for GET /exports/{id}
+    // here, so this also covers the fallback to the list.
+    const id = await admin.startExport('test_cam', start, end, { name: 'ci case export', caseId: kase.id });
+    const e = await wait(id);
+    assert.equal(e.case_id, kase.id);
+    try {
+      const res = await viewer.request('GET', `/exports/${id}`);
+      await res.text();
+      console.log(`GET /exports/{id} for an export in a case: ${res.status}`);
+    } catch (err) {
+      console.log(`GET /exports/{id} for an export in a case: ${err.message}`);
+    }
+    assert.deepEqual(await ids({ caseId: kase.id }), new Set([id]));
+    assert.ok(!(await ids({ caseId: EXPORTS_UNASSIGNED })).has(id));
+    assert.equal((await ids({ cameras: ['not_a_cam'] })).size, 0);
+    assert.ok((await ids({ cameras: ['test_cam'], after: start - 1, before: end })).has(id));
+
+    // The thumbnail is served next to the API.
+    if (e.thumb_path) {
+      const img = await viewer.exportThumbnail(e);
+      assert.ok(img.length > 0);
+    }
+
+    // A viewer can batch exports into a new case, but not into an existing one.
+    await assert.rejects(viewer.startExports([{ camera: 'test_cam', start, end }], { caseId: kase.id }), forbidden);
+    const res = await viewer.startExports(
+      [
+        { camera: 'test_cam', start, end, name: 'ci batch 1', clientItemId: 'one' },
+        { camera: 'test_cam', start: 1000, end: 1030, clientItemId: 'empty' },
+        { camera: 'test_cam', start, end, name: 'ci batch 2', clientItemId: 'two' },
+      ],
+      { newCaseName: 'ci batch case' },
+    );
+    if (res.export_case_id) cases.push(res.export_case_id);
+    assert.ok(res.export_case_id, JSON.stringify(res));
+    assert.equal(res.export_ids.length, 2, JSON.stringify(res));
+    assert.equal(res.results.length, 3);
+    assert.equal(res.results[0].success, true);
+    assert.equal(res.results[0].client_item_id, 'one');
+    assert.equal(res.results[1].success, false);
+    assert.equal(res.results[1].item_index, 1);
+    assert.ok(res.results[1].error);
+    assert.equal(res.results[2].success, true);
+    assert.equal(res.results[2].client_item_id, 'two');
+    assert.ok(Array.isArray(await viewer.exportJobs()));
+    for (const x of res.export_ids) assert.equal((await wait(x)).case_id, res.export_case_id);
+    assert.equal((await ids({ caseId: res.export_case_id })).size, 2);
+
+    // The case downloads as one zip.
+    const zip = await viewer.exportCaseArchive(res.export_case_id);
+    const reader = zip.body.getReader();
+    let head = new Uint8Array(0);
+    while (head.length < 4) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      head = new Uint8Array([...head, ...value]);
+    }
+    await reader.cancel();
+    assert.deepEqual([...head.subarray(0, 4)], [0x50, 0x4b, 0x03, 0x04]);
+
+    // Moving exports between cases needs an admin.
+    const [first] = res.export_ids;
+    await assert.rejects(viewer.assignExports(kase.id, [first]), forbidden);
+    await admin.assignExports(kase.id, [first]);
+    const inCase = await ids({ caseId: kase.id });
+    assert.ok(inCase.size === 2 && inCase.has(first));
+    await admin.assignExports(null, [first]);
+    assert.ok((await ids({ caseId: EXPORTS_UNASSIGNED })).has(first));
+    await assert.rejects(admin.assignExports('no_such_case', [first]), (e) => isNotFound(e));
+
+    // Bulk delete is all or nothing.
+    await assert.rejects(viewer.deleteExports(res.export_ids), forbidden);
+    await assert.rejects(admin.deleteExports([first, 'no_such_export']), (e) => isNotFound(e));
+    await viewer.export(first);
+    await admin.deleteExports(res.export_ids);
+    for (const x of res.export_ids) await assert.rejects(viewer.export(x), (err) => isNotFound(err));
+
+    // Deleting a case keeps its exports unless asked.
+    await admin.deleteExportCase(res.export_case_id);
+    await assert.rejects(viewer.exportCase(res.export_case_id), (err) => isNotFound(err));
+    await admin.deleteExportCase(kase.id, true);
+    await assert.rejects(viewer.export(id), (err) => isNotFound(err));
+    cases.length = 0;
+  } finally {
+    for (const k of cases) await admin.deleteExportCase(k, true).catch(() => {});
   }
 });
 

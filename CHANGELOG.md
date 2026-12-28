@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+Added:
+
+- Export cases (Frigate 0.18): `exportCases`, `exportCase`, `createExportCase`, `updateExportCase` and
+  `deleteExportCase` (optionally with its exports), `assignExports` to move exports in or out of a case, and
+  `exportCaseArchive` / `exportCaseArchiveURL` for a zip of every finished export in a case. Exports have a
+  `case_id`, and `startExport` takes a `caseId` to start an export straight into a case.
+- `startExports` queues up to 50 exports in one call, each with its own camera and range, optionally into a new or
+  existing case, and returns a result per item.
+- `findExports` filters by case (or no case), cameras and date. Older servers ignore the filters, so it also
+  filters on the client.
+- `deleteExports` deletes several exports at once; on 0.18 it is all or nothing. Older servers get one DELETE per
+  export.
+- `exportJobs` lists queued and running exports. `ExportJob` gains the case and the requested range.
+- `exportThumbnail` and `exportThumbnailURL` for an export's preview image.
+- `UnsupportedError`, thrown by the 0.18 only calls on older servers instead of a bare 404 or 405.
+
+Fixed:
+
+- `export` works around a Frigate 0.18.4 bug that answers 500 for an export in a case by finding it in the list.
+
+CI:
+
+- The real-Frigate test makes cases, starts a batch, moves, downloads and bulk deletes exports.
+
 ## 0.5.0
 
 Added:

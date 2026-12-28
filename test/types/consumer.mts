@@ -13,6 +13,10 @@ import {
   type ReviewSegment,
   type FrigateMessage,
   type TrackedObject,
+  type ExportCase,
+  type BatchExportResult,
+  UnsupportedError,
+  EXPORTS_UNASSIGNED,
 } from 'frigate-client';
 
 const c = new FrigateClient('http://frigate:5000', { fetch, user: 'viewer', password: 'x' });
@@ -83,3 +87,16 @@ try {
   if (e instanceof ExportTimeoutError) console.log(e.id, e.message);
 }
 void [job.status, video, videoURL];
+const kases: ExportCase[] = await c.exportCases();
+const batch: BatchExportResult = await c.startExports([{ camera: 'cam', start: new Date(), end: 1700000060 }], { newCaseName: 'Porch' });
+const inCase = await c.findExports({ caseId: batch.export_case_id ?? EXPORTS_UNASSIGNED, cameras: ['cam'] });
+const caseId: string | null | undefined = inCase[0]?.case_id;
+const thumb: string | undefined = c.exportThumbnailURL(inCase[0]!);
+await c.assignExports(null, batch.export_ids);
+await c.deleteExports(batch.export_ids);
+try {
+  await c.exportCase('x');
+} catch (e) {
+  if (e instanceof UnsupportedError) console.log(e.feature, e.cause);
+}
+void [kases, caseId, thumb];

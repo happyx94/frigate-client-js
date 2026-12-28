@@ -1,5 +1,5 @@
 import { normalizeEvent, normalizeReview, toTimestamp } from './decode.js';
-import type { Event, Export, ExportJob, Recording, RecordingGap, RecordingSummaryDay, ReviewSegment, Severity, Stats } from './types.js';
+import type { BatchExportResult, Event, Export, ExportCase, ExportJob, Recording, RecordingGap, RecordingSummaryDay, ReviewSegment, Severity, Stats } from './types.js';
 
 /** How much a call reads into memory by default: 64 MiB. See `ClientOptions.maxResponseSize`. */
 export const DEFAULT_MAX_RESPONSE_SIZE = 64 * 1024 * 1024;
@@ -226,6 +226,71 @@ export interface ExportOptions {
    * Frigate's default timelapse settings; older servers get the `timelapse_25x` playback option.
    */
   timelapse?: boolean;
+  /**
+   * Put the export in an existing export case. Needs Frigate 0.18; older servers would drop it, so
+   * `startExport` throws an UnsupportedError there instead.
+   */
+  caseId?: string;
+}
+
+/** The `caseId` for `findExports` that matches exports in no case. */
+export const EXPORTS_UNASSIGNED = 'unassigned';
+
+/** Filters for `findExports`. Fields left out match everything. */
+export interface ExportsQuery {
+  /** exports in this case, or in none with `EXPORTS_UNASSIGNED` */
+  caseId?: string;
+  cameras?: readonly string[];
+  /** exported range starts at or after this */
+  after?: TimeInput;
+  /** exported range starts at or before this */
+  before?: TimeInput;
+}
+
+/** What `updateExportCase` changes. Fields left out stay as they are. */
+export interface ExportCaseUpdate {
+  name?: string;
+  description?: string;
+}
+
+/** The most items Frigate takes in one `startExports` call. */
+export const MAX_BATCH_EXPORTS = 50;
+
+/** One export in a `startExports` call. */
+export interface BatchExportItem {
+  camera: string;
+  start: TimeInput;
+  end: TimeInput;
+  /** friendly name; Frigate picks one when left out */
+  name?: string;
+  /** any string of yours, up to 128 characters, sent back in the item's result */
+  clientItemId?: string;
+}
+
+/** Which case a `startExports` batch goes into. With neither set the exports are in no case. */
+export interface BatchExportOptions {
+  /** an existing case; Frigate allows this for admins only */
+  caseId?: string;
+  /**
+   * Make a new case for the batch, when `caseId` is not set. Any user who can see the cameras can do
+   * this. Frigate drops the new case again if no export could be queued.
+   */
+  newCaseName?: string;
+  newCaseDescription?: string;
+}
+
+/**
+ * Thrown by calls that need a newer Frigate than the server has, such as export cases on a server
+ * before 0.18. `cause` is the server's answer, when there was one.
+ */
+export class UnsupportedError extends Error {
+  /** what needs the newer server, such as `"export cases"` */
+  readonly feature: string;
+  constructor(feature: string, cause?: unknown) {
+    super(`frigate: ${feature} need Frigate 0.18 or newer`, cause === undefined ? undefined : { cause });
+    this.name = 'UnsupportedError';
+    this.feature = feature;
+  }
 }
 
 /** Options for `waitForExport`. */
@@ -326,6 +391,46 @@ function isMissingRoute(err: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+// An older server's answer for a missing 0.18 route: FastAPI's bare 404, or a 405 where the new path
+// collides with GET /exports/{id}.
+function orUnsupported(feature: string, err: unknown): unknown {
+  if (isMissingRoute(err) || (err instanceof FrigateError && err.status === 405)) return new UnsupportedError(feature, err);
+  return err;
+}
+
+function checkIDs(fn: string, ids: readonly string[]): void {
+  if (!Array.isArray(ids) || ids.length === 0) throw new TypeError(`frigate: ${fn} needs at least one ID`);
+  if (ids.some((id) => typeof id !== 'string' || !id)) throw new TypeError(`frigate: ${fn} got an empty ID`);
+}
+
+const casePath = (id: string): string => `/cases/${enc(id)}`;
+
+// Fills in case_id from export_case_id, or from export_case, which is an ID in lists and the whole
+// case object for a single export.
+function normalizeExport(raw: unknown): Export {
+  const e = (raw && typeof raw === 'object' ? raw : {}) as Export;
+  let id: unknown = e.export_case_id;
+  if (typeof id !== 'string' || !id) {
+    const c: unknown = e.export_case;
+    id = typeof c === 'string' ? c : c && typeof c === 'object' ? (c as { id?: unknown }).id : undefined;
+  }
+  e.case_id = typeof id === 'string' && id ? id : null;
+  return e;
+}
+
+// The path nginx serves an export's thumbnail under, from its path on the Frigate host.
+function exportThumbPath(e: Pick<Export, 'thumb_path'>): string | undefined {
+  const p = typeof e.thumb_path === 'string' ? e.thumb_path : '';
+  const media = '/media/frigate';
+  if (p.startsWith(media)) {
+    const rest = p.slice(media.length);
+    if (rest.startsWith('/clips/') && !rest.includes('/../')) return rest.split('/').map(enc).join('/');
+  }
+  const base = p.replace(/\/+$/, '').split('/').pop() ?? '';
+  if (!base || base === '.' || base === '..') return undefined;
+  return '/clips/export/' + enc(base);
 }
 
 // "0.15.2-abc" older than major.minor? False when it doesn't parse.
@@ -880,8 +985,8 @@ export class FrigateClient {
     }
   }
 
-  async #freshJSON<T>(path: string, opts: CallOptions): Promise<T> {
-    const res = await this.#send('GET', this.url(path), undefined, opts.signal, true);
+  async #freshJSON<T>(path: string, opts: CallOptions, query?: Query): Promise<T> {
+    const res = await this.#send('GET', this.url(path, query), undefined, opts.signal, true);
     const text = await readCapped(res, this.#maxBody, `GET ${path}`, 'text');
     try {
       return JSON.parse(text) as T;
@@ -890,8 +995,8 @@ export class FrigateClient {
     }
   }
 
-  async #action<T extends object = object>(method: string, path: string, body: unknown, opts: CallOptions): Promise<T> {
-    const r = await this.#json<{ success?: boolean; message?: string } & T>(method, path, undefined, body, opts);
+  async #action<T extends object = object>(method: string, path: string, body: unknown, opts: CallOptions, query?: Query): Promise<T> {
+    const r = await this.#json<{ success?: boolean; message?: string } & T>(method, path, query, body, opts);
     if (!r || r.success !== true) {
       throw new FrigateError(200, `frigate: ${method} ${path}: ${r?.message ?? 'request failed'}`, JSON.stringify(r));
     }
@@ -1153,17 +1258,65 @@ export class FrigateClient {
   /** All exports on cameras the user can see, newest first. Export reads skip Frigate's short API cache. */
   async exports(opts: CallOptions = {}): Promise<Export[]> {
     const list = await this.#freshJSON<unknown>('/exports', opts);
-    return Array.isArray(list) ? (list as Export[]) : [];
+    return Array.isArray(list) ? list.map(normalizeExport) : [];
+  }
+
+  /**
+   * The exports that match q, newest first. Frigate 0.18 filters on the server; older servers send
+   * every export and the filter runs here, so the answer is the same either way.
+   */
+  async findExports(q: ExportsQuery = {}, opts: CallOptions = {}): Promise<Export[]> {
+    const after = q.after === undefined ? undefined : Number(ts(q.after));
+    const before = q.before === undefined ? undefined : Number(ts(q.before));
+    const query: Query = {
+      export_case_id: q.caseId || undefined,
+      cameras: q.cameras,
+      start_date: after,
+      end_date: before,
+    };
+    const list = await this.#freshJSON<unknown>('/exports', opts, query);
+    const cams = q.cameras && q.cameras.length ? new Set(q.cameras) : undefined;
+    return (Array.isArray(list) ? list.map(normalizeExport) : []).filter((e) => {
+      if (q.caseId === EXPORTS_UNASSIGNED && e.case_id) return false;
+      if (q.caseId && q.caseId !== EXPORTS_UNASSIGNED && e.case_id !== q.caseId) return false;
+      if (after !== undefined && !(e.date >= after)) return false;
+      if (before !== undefined && !(e.date <= before)) return false;
+      return !cams || cams.has(e.camera);
+    });
   }
 
   /** One export. A missing one throws a FrigateError for which `isNotFound` is true. */
-  export(id: string, opts: CallOptions = {}): Promise<Export> {
-    return this.#freshJSON<Export>(`/exports/${enc(id)}`, opts);
+  async export(id: string, opts: CallOptions = {}): Promise<Export> {
+    try {
+      return normalizeExport(await this.#freshJSON<unknown>(`/exports/${enc(id)}`, opts));
+    } catch (err) {
+      // Frigate 0.18.4 answers 500 for an export that is in a case, because it can't encode the
+      // case's dates. The list has the same fields, so look there before giving up.
+      if (!(err instanceof FrigateError) || err.status !== 500) throw err;
+      let found: Export | undefined;
+      try {
+        found = (await this.exports(opts)).find((e) => e.id === id);
+      } catch {
+        /* report the first error */
+      }
+      if (found) return found;
+      throw err;
+    }
   }
 
   /** The job behind an export started recently. Needs Frigate 0.18 or newer; older servers answer 404. */
   exportJob(id: string, opts: CallOptions = {}): Promise<ExportJob> {
     return this.#freshJSON<ExportJob>(`/jobs/export/${enc(id)}`, opts);
+  }
+
+  /** The exports that are queued or running on cameras the user can see. Needs Frigate 0.18. */
+  async exportJobs(opts: CallOptions = {}): Promise<ExportJob[]> {
+    try {
+      const list = await this.#freshJSON<unknown>('/jobs/export', opts);
+      return Array.isArray(list) ? (list as ExportJob[]) : [];
+    } catch (err) {
+      throw orUnsupported('export jobs', err);
+    }
   }
 
   /**
@@ -1181,6 +1334,17 @@ export class FrigateClient {
     if (!(e > s)) throw new TypeError('frigate: startExport needs an end after the start');
     const body: Record<string, string> = { source: o.preview ? 'preview' : 'recordings' };
     if (o.name) body.name = o.name;
+    if (o.caseId) {
+      // Older servers ignore the field and would file the export under no case.
+      let v: string | undefined;
+      try {
+        v = await this.version(opts);
+      } catch {
+        /* assume a current server */
+      }
+      if (v !== undefined && versionBefore(v, 0, 18)) throw new UnsupportedError('export cases');
+      body.export_case_id = o.caseId;
+    }
     const tail = `/${enc(camera)}/start/${s}/end/${e}`;
     if (o.timelapse) {
       try {
@@ -1200,6 +1364,43 @@ export class FrigateClient {
       throw new FrigateError(200, `frigate: POST ${path}: no export_id in the response`, JSON.stringify(r));
     }
     return r.export_id;
+  }
+
+  /**
+   * Queues up to `MAX_BATCH_EXPORTS` exports in one call, each with its own camera and range, and can
+   * file them all in one case. Items Frigate can't export, such as a range with nothing recorded, fail
+   * on their own and the rest go ahead; see each item's result. Frigate answers 400 when no item could
+   * be queued and 503 when its export queue has no room for the whole batch. Items are checked like
+   * `startExport` before sending. Use `waitForExport` on each ID. Needs Frigate 0.18.
+   */
+  async startExports(items: readonly BatchExportItem[], o: BatchExportOptions = {}, opts: CallOptions = {}): Promise<BatchExportResult> {
+    if (!Array.isArray(items) || items.length === 0 || items.length > MAX_BATCH_EXPORTS) {
+      throw new TypeError(`frigate: startExports takes 1 to ${MAX_BATCH_EXPORTS} items, got ${Array.isArray(items) ? items.length : 0}`);
+    }
+    const wire = items.map((it, i) => {
+      if (!it || !it.camera) throw new TypeError(`frigate: startExports item ${i} has no camera`);
+      const s = it.start === undefined ? NaN : Number(ts(it.start));
+      const e = it.end === undefined ? NaN : Number(ts(it.end));
+      if (!inRange(s) || !inRange(e)) {
+        throw new TypeError(`frigate: startExports item ${i} needs times after the Unix epoch and before the year 10000`);
+      }
+      if (!(e > s)) throw new TypeError(`frigate: startExports item ${i} needs an end after the start`);
+      const w: Record<string, string | number> = { camera: it.camera, start_time: s, end_time: e };
+      if (it.name) w.friendly_name = it.name;
+      if (it.clientItemId) w.client_item_id = it.clientItemId;
+      return w;
+    });
+    const body: Record<string, unknown> = { items: wire };
+    if (o.caseId) body.export_case_id = o.caseId;
+    else if (o.newCaseName) {
+      body.new_case_name = o.newCaseName;
+      if (o.newCaseDescription) body.new_case_description = o.newCaseDescription;
+    }
+    try {
+      return await this.#json<BatchExportResult>('POST', '/exports/batch', undefined, body, opts);
+    } catch (err) {
+      throw orUnsupported('batch exports', err);
+    }
   }
 
   /**
@@ -1275,13 +1476,135 @@ export class FrigateClient {
   }
 
   /** Deletes an export and its file. Needs an admin; Frigate refuses while the file is being written. */
-  async deleteExport(id: string, opts: CallOptions = {}): Promise<void> {
+  deleteExport(id: string, opts: CallOptions = {}): Promise<void> {
+    return this.deleteExports([id], opts);
+  }
+
+  /**
+   * Deletes several exports and their files in one call. Needs an admin. On Frigate 0.18 it is all or
+   * nothing: if one ID is unknown (404) or one export is still being written (400), none are deleted.
+   * Older servers have no bulk delete, so each export is deleted in turn and the first failure stops
+   * the rest.
+   */
+  async deleteExports(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
+    checkIDs('deleteExports', ids);
     try {
-      await this.#action('POST', '/exports/delete', { ids: [id] }, opts);
+      await this.#action('POST', '/exports/delete', { ids }, opts);
+      return;
     } catch (err) {
       // Before 0.18 each export had its own DELETE.
       if (!(err instanceof FrigateError) || err.status !== 405) throw err;
-      await this.#action('DELETE', `/export/${enc(id)}`, undefined, opts);
+    }
+    for (const id of ids) await this.#action('DELETE', `/export/${enc(id)}`, undefined, opts);
+  }
+
+  /**
+   * URL of an export's thumbnail, a WebP served next to the API behind the same auth. Undefined when
+   * the export has no thumbnail.
+   */
+  exportThumbnailURL(e: Pick<Export, 'thumb_path'>): string | undefined {
+    const p = exportThumbPath(e);
+    return p === undefined ? undefined : this.baseURL.replace(/\/api$/, '') + p;
+  }
+
+  /** An export's thumbnail. Capped by `maxResponseSize`. Throws a TypeError when it has none. */
+  async exportThumbnail(e: Pick<Export, 'id' | 'thumb_path'>, opts: CallOptions = {}): Promise<Uint8Array> {
+    const p = exportThumbPath(e);
+    if (p === undefined) throw new TypeError(`frigate: export ${e.id} has no thumbnail`);
+    const res = await this.#send('GET', this.baseURL.replace(/\/api$/, '') + p, undefined, opts.signal, false);
+    return readCapped(res, this.#maxBody, `GET ${p}`, 'bytes');
+  }
+
+  // Export cases (Frigate 0.18; older servers throw an UnsupportedError)
+
+  /** All export cases, newest first. */
+  async exportCases(opts: CallOptions = {}): Promise<ExportCase[]> {
+    try {
+      const list = await this.#freshJSON<unknown>('/cases', opts);
+      return Array.isArray(list) ? (list as ExportCase[]) : [];
+    } catch (err) {
+      throw orUnsupported('export cases', err);
+    }
+  }
+
+  /** One export case. A missing one throws a FrigateError for which `isNotFound` is true. */
+  async exportCase(id: string, opts: CallOptions = {}): Promise<ExportCase> {
+    if (!id) throw new TypeError('frigate: exportCase needs an ID');
+    try {
+      return await this.#freshJSON<ExportCase>(casePath(id), opts);
+    } catch (err) {
+      throw orUnsupported('export cases', err);
+    }
+  }
+
+  /** Makes a new export case and returns it. Needs an admin. Frigate caps the name at 100 characters. */
+  async createExportCase(name: string, description?: string, opts: CallOptions = {}): Promise<ExportCase> {
+    if (!name) throw new TypeError('frigate: createExportCase needs a name');
+    const body: Record<string, string> = { name };
+    if (description) body.description = description;
+    try {
+      return await this.#json<ExportCase>('POST', '/cases', undefined, body, opts);
+    } catch (err) {
+      throw orUnsupported('export cases', err);
+    }
+  }
+
+  /** Changes a case's name, description or both. Needs an admin. */
+  async updateExportCase(id: string, u: ExportCaseUpdate, opts: CallOptions = {}): Promise<void> {
+    if (!id) throw new TypeError('frigate: updateExportCase needs an ID');
+    if (u.name === undefined && u.description === undefined) throw new TypeError('frigate: updateExportCase has nothing to change');
+    if (u.name === '') throw new TypeError("frigate: updateExportCase can't set an empty name");
+    const body: Record<string, string> = {};
+    if (u.name !== undefined) body.name = u.name;
+    if (u.description !== undefined) body.description = u.description;
+    try {
+      await this.#action('PATCH', casePath(id), body, opts);
+    } catch (err) {
+      throw orUnsupported('export cases', err);
+    }
+  }
+
+  /**
+   * Deletes a case. Needs an admin. Its exports stay and belong to no case, unless `deleteExports` is
+   * true; then they are deleted too, along with any of its exports still queued.
+   */
+  async deleteExportCase(id: string, deleteExports = false, opts: CallOptions = {}): Promise<void> {
+    if (!id) throw new TypeError('frigate: deleteExportCase needs an ID');
+    try {
+      await this.#action('DELETE', casePath(id), undefined, opts, deleteExports ? { delete_exports: 'true' } : undefined);
+    } catch (err) {
+      throw orUnsupported('export cases', err);
+    }
+  }
+
+  /**
+   * Moves exports into a case, or out of any case when `caseId` is null or empty. Needs an admin. All
+   * or nothing: an unknown export or case is a 404 and nothing changes.
+   */
+  async assignExports(caseId: string | null, ids: readonly string[], opts: CallOptions = {}): Promise<void> {
+    checkIDs('assignExports', ids);
+    try {
+      await this.#action('POST', '/exports/reassign', { ids, export_case_id: caseId || null }, opts);
+    } catch (err) {
+      throw orUnsupported('export cases', err);
+    }
+  }
+
+  /** URL of a zip holding every finished export in a case. */
+  exportCaseArchiveURL(id: string): string {
+    return this.url(`${casePath(id)}/download`);
+  }
+
+  /**
+   * A zip of every finished export in a case that the user can see, as a response; read `body` as a
+   * stream. Not capped by `maxResponseSize`. A case with no finished exports is a 404.
+   */
+  async exportCaseArchive(id: string, opts: CallOptions = {}): Promise<ResponseLike> {
+    if (!id) throw new TypeError('frigate: exportCaseArchive needs an ID');
+    try {
+      return await this.request('GET', `${casePath(id)}/download`, { signal: opts.signal });
+    } catch (err) {
+      throw orUnsupported('export cases', err);
     }
   }
 

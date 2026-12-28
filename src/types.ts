@@ -166,10 +166,50 @@ export interface Export {
   thumb_path: string;
   /** true while Frigate is still writing the file */
   in_progress: boolean;
+  /**
+   * The export case the export is in, or null. The client fills this in from `export_case`, which
+   * Frigate sends as an ID in lists and as the whole case for a single export. Cases need Frigate 0.18.
+   */
+  case_id?: string | null;
+  /** as Frigate sends it; prefer `case_id` */
+  export_case?: string | { id: string; [key: string]: unknown } | null;
   [key: string]: unknown;
 }
 
-/** A queued or recent export job, from `exportJob`. Frigate 0.18 and later keep finished ones briefly. */
+/** A group of exports, for example all the clips about one incident. Frigate 0.18 and later. */
+export interface ExportCase {
+  id: string;
+  name: string;
+  description: string | null;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+  [key: string]: unknown;
+}
+
+/** Frigate's answer to `startExports`. */
+export interface BatchExportResult {
+  /** the case the exports went into, or null */
+  export_case_id: string | null;
+  /** the exports that were queued */
+  export_ids: string[];
+  /** one per item, in request order */
+  results: BatchExportItemResult[];
+  [key: string]: unknown;
+}
+
+/** The result for one item of a `startExports` batch. */
+export interface BatchExportItemResult {
+  camera: string;
+  export_id: string | null;
+  success: boolean;
+  status: string | null;
+  error: string | null;
+  item_index: number;
+  client_item_id: string | null;
+  [key: string]: unknown;
+}
+
+/** A queued or recent export job, from `exportJob` or `exportJobs`. Frigate 0.18 and later keep finished ones briefly. */
 export interface ExportJob {
   id: string;
   status: 'queued' | 'running' | 'success' | 'failed' | 'cancelled' | (string & {});
@@ -180,6 +220,12 @@ export interface ExportJob {
   error_message?: string | null;
   current_step?: string;
   progress_percent?: number;
+  job_type?: string;
+  export_case_id?: string | null;
+  /** start of the range asked for */
+  request_start_time?: Timestamp | null;
+  /** end of the range asked for */
+  request_end_time?: Timestamp | null;
   [key: string]: unknown;
 }
 

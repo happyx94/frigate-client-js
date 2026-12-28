@@ -56,6 +56,8 @@ Also covered:
 - exports: `startExport` (a camera's footage between two times, optionally preview footage or a 25x timelapse),
   `waitForExport`, `exports`, `export`, `exportVideo` (the MP4, streamed and not capped), `exportVideoURL`,
   `renameExport`, `deleteExport`, and `exportJob` on Frigate 0.18
+- export cases (Frigate 0.18): `exportCases`, `startExports`, `findExports`, `assignExports`, `deleteExports`,
+  `exportCaseArchive`, see [Export cases](#export-cases)
 - `stats`, `config`, `cameraNames`, `version`
 
 For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
@@ -81,6 +83,30 @@ await frigate.deleteExport(id);
 `waitForExport` throws an `ExportTimeoutError` when `timeoutMs` runs out, an `ExportFailedError` when Frigate 0.18
 reports the job failed, and stops when `signal` aborts. Renaming and deleting need an admin. Frigate 0.18 moved
 timelapse, delete and the export jobs to new endpoints; the client falls back to the older ones by itself.
+
+### Export cases
+
+Frigate 0.18 can group exports into cases, start many exports in one call and move or delete them in bulk.
+
+```ts
+const res = await frigate.startExports(
+  [
+    { camera: 'front_door', start: t1, end: t2, name: 'Arrives' },
+    { camera: 'driveway', start: t3, end: t4, name: 'Leaves' },
+  ],
+  { newCaseName: 'Package drop' },
+);
+// wait on each of res.export_ids, then:
+const zip = await frigate.exportCaseArchive(res.export_case_id!); // every finished export in the case
+const mine = await frigate.findExports({ caseId: res.export_case_id! });
+```
+
+`exportCases`, `exportCase`, `createExportCase`, `updateExportCase` and `deleteExportCase` manage cases,
+`assignExports` moves exports in or out of one, `deleteExports` deletes several at once, `exportJobs` lists queued
+and running exports and `exportThumbnail` fetches an export's preview image. Each export has a `case_id`. Changing
+cases and deleting need an admin; any user can start a batch into a new case. On older servers these calls throw an
+`UnsupportedError`, except `deleteExports`, which deletes one export at a time there, and `findExports`, which
+filters on the client.
 
 ## Auth
 
@@ -222,6 +248,8 @@ at `/ws`, pass each frame to `decodeWS`.
   default and throw a `TooLargeError`. Change it with `maxResponseSize`; clips, export videos and `request()` are not capped.
 - `recordingClip` copies the stream without re-encoding, so it starts at the keyframe at or before `start`. Frigate
   answers 400 when nothing was recorded in the range.
+- Frigate 0.18.4 answers 500 to `GET /exports/{id}` for an export that is in a case, because it can't encode the
+  case's dates. `export` and `waitForExport` then find the export in the list instead.
 - Review marks are per user. Frigate queues its database writes, so a mark can take a few seconds to show up in
   `reviews()`.
 - Field names stay snake_case as on the wire, so the types also fit responses you fetch with `getJSON`.
