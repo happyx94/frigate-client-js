@@ -7,7 +7,7 @@ Unofficial TypeScript client for the [Frigate NVR](https://frigate.video) HTTP A
 JSON it publishes over MQTT and its websocket.
 
 Maintained by [@happyx94](https://github.com/happyx94). Not affiliated with or endorsed by Frigate, Inc. or the
-Frigate project. There is also a Go version: [frigate-client-go](https://github.com/happyx94/frigate-client-go).
+Frigate project. Also in Go, Rust and Swift, see [Other languages](#other-languages).
 
 - No dependencies. Uses `fetch`, so it runs on Node 20+, Deno, Bun and in browsers.
 - ESM and CommonJS builds with type definitions.
@@ -228,6 +228,17 @@ at `/ws`, pass each frame to `decodeWS`.
 - `Event` is also exported as `FrigateEvent`, for code that also uses the DOM `Event` type.
 - Array filters are sent comma separated, as Frigate expects, so camera and label names can't contain commas.
 - The type definitions need TypeScript 5.0 or newer.
+
+## Other languages
+
+The same client exists in four languages. All four cover the same REST calls: events, review items, recordings,
+exports, media, system info and login or proxy auth. They differ in what else they ship.
+
+| Language | Repo | Package | MQTT and websocket decoders | Runtime |
+| --- | --- | --- | --- | --- |
+| Go | [frigate-client-go](https://github.com/happyx94/frigate-client-go) | [pkg.go.dev](https://pkg.go.dev/github.com/happyx94/frigate-client-go) | Yes | Standard library only, Go 1.22+ |
+| Rust | [frigate-client-rs](https://github.com/happyx94/frigate-client-rs) | [crates.io: `frigate-client`](https://crates.io/crates/frigate-client) | No | tokio and reqwest, MSRV 1.85 |
+| Swift | [frigate-client-swift](https://github.com/happyx94/frigate-client-swift) | [Swift Package Index: `FrigateKit`](https://swiftpackageindex.com/happyx94/frigate-client-swift) | No | No dependencies, Apple platforms, Linux, Android |
 
 ## License
 
