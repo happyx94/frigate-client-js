@@ -183,6 +183,12 @@ In cookie mode a `Cookie` in `headers`, such as a proxy's session cookie, goes a
 Frigate's cookie itself, and an `Authorization: Bearer` there is refused, since Frigate would read it before the
 cookie.
 
+Redirects are followed by the client, not by fetch, and only within Frigate's own scheme, host and port. A redirect
+anywhere else, http to https included, fails with a `FrigateError` carrying the 3xx status. fetch on its own drops
+only `Authorization` (and in Node `Cookie`) on a redirect to another host, so `headers` and `proxy` values would go
+along. This covers the client's own requests. Browsers, players given `requestHeaders()`, and a custom fetch that
+ignores `redirect` still follow redirects with your headers.
+
 Players and image loaders fetch URLs from `clipURL`, `snapshotURL` and friends themselves. `requestHeaders()` gives
 them the same headers, token included. It's a copy, and a refresh the player gets back doesn't reach the client,
 so take fresh headers after `frigate.token` changes.

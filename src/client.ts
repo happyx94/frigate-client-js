@@ -35,6 +35,11 @@ export interface FetchInit {
   body?: string;
   signal?: AbortSignalLike;
   credentials?: 'include' | 'same-origin' | 'omit';
+  /**
+   * `"manual"` outside browsers: the client follows redirects itself, and only within Frigate's own origin. A
+   * custom fetch should hand back the 3xx response as it came.
+   */
+  redirect?: 'manual' | 'follow';
 }
 
 /** Any fetch-compatible function: the global fetch, undici, node-fetch and so on. */
@@ -686,6 +691,42 @@ async function readStream(body: ByteStream, limit: number, context: string): Pro
   return out;
 }
 
+const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 10;
+
+// The package builds without DOM or Node types; every runtime it supports has URL.
+interface ParsedURL {
+  readonly origin: string;
+  readonly protocol: string;
+  readonly host: string;
+  readonly hostname: string;
+  readonly username: string;
+  readonly password: string;
+  hash: string;
+  readonly href: string;
+}
+const URLCtor = (globalThis as unknown as { URL: new (url: string, base?: string) => ParsedURL }).URL;
+
+// In a browser the script can't see a redirect response (redirect: "manual" gives an opaque one), so there the
+// browser follows redirects itself, as before.
+function inBrowser(): boolean {
+  const g = globalThis as unknown as { document?: unknown; importScripts?: unknown; navigator?: { userAgent?: unknown } };
+  // jsdom and happy-dom put a document on Node's global while Node's fetch still does the work.
+  const ua = typeof g.navigator?.userAgent === 'string' ? g.navigator.userAgent : '';
+  if (/jsdom|happydom|happy-dom/i.test(ua)) return false;
+  return typeof g.document === 'object' || typeof g.importScripts === 'function';
+}
+
+async function discard(res: ResponseLike): Promise<void> {
+  const b = res.body as { cancel?: () => Promise<void>; destroy?: () => void } | null | undefined;
+  try {
+    if (typeof b?.cancel === 'function') await b.cancel();
+    else b?.destroy?.();
+  } catch {
+    // nothing to do
+  }
+}
+
 async function readLimited(res: ResponseLike): Promise<string> {
   try {
     const t = await res.text();
@@ -778,6 +819,7 @@ export class FrigateClient {
   readonly #headers: Record<string, string>;
   readonly #credentials: FetchInit['credentials'];
   readonly #maxBody: number;
+  readonly #browser = inBrowser();
   #token: string | undefined;
   #login: Promise<void> | undefined;
 
@@ -864,7 +906,7 @@ export class FrigateClient {
       // The token would replace the proxy's own Authorization on every later request.
       throw new TypeError('frigate: headers set Authorization, so a bearer token has nowhere to go; use tokenTransport: "cookie"');
     }
-    const res = await this.#fetch(this.url('/login'), {
+    const res = await this.#fetchFollow(this.url('/login'), {
       method: 'POST',
       headers: this.#baseHeaders(true, false),
       body: JSON.stringify({ user, password }),
@@ -922,6 +964,68 @@ export class FrigateClient {
     if (fresh && fresh !== sent && COOKIE_VALUE.test(fresh) && looksLikeJWT(fresh)) this.#token = fresh;
   }
 
+  // Follows redirects here instead of in fetch. On a redirect to another host fetch drops only Authorization (and
+  // in Node, Cookie), so `headers` and `proxy` values, such as a proxy service token, would go along. Like the Go,
+  // Rust and Swift clients, only redirects within the same scheme, host and port are followed; anything else
+  // fails with the 3xx status. Errors name the origin only, since a Location can carry a token.
+  async #fetchFollow(url: string, init: FetchInit, sent?: string): Promise<ResponseLike> {
+    if (this.#browser) return this.#fetch(url, init);
+    let cur = url;
+    let req: FetchInit = { ...init, redirect: 'manual' };
+    for (let hops = 0; ; hops++) {
+      const res = await this.#fetch(cur, req);
+      if ((res as { type?: string }).type === 'opaqueredirect') {
+        throw new FrigateError(res.status, 'frigate: the server redirected, but this fetch hides redirect responses; pass a fetch that returns them as they are');
+      }
+      if (res.status === 0) throw new FrigateError(0, 'frigate: fetch returned an opaque response (status 0)');
+      if (!REDIRECT_CODES.has(res.status)) return res;
+      const loc = res.headers.get('location');
+      if (loc === null) return res;
+      await discard(res);
+      if (hops >= MAX_REDIRECTS) throw new FrigateError(res.status, `frigate: stopped after ${MAX_REDIRECTS} redirects`);
+      let next: ParsedURL;
+      try {
+        next = new URLCtor(loc, cur);
+      } catch {
+        throw new FrigateError(res.status, 'frigate: redirect has an invalid Location');
+      }
+      const from = new URLCtor(cur);
+      const web = next.protocol === 'http:' || next.protocol === 'https:';
+      if (!web || next.protocol !== from.protocol || next.origin !== from.origin) {
+        const where = web ? `${next.protocol}//${next.host}` : next.protocol;
+        if (from.protocol === 'http:' && next.protocol === 'https:' && next.hostname === from.hostname) {
+          throw new FrigateError(res.status, `frigate: the server redirects to https (${where}); use that as the base URL`);
+        }
+        throw new FrigateError(res.status, `frigate: refusing redirect to another origin (${where})`);
+      }
+      if (next.username !== '' || next.password !== '') {
+        throw new FrigateError(res.status, 'frigate: redirect Location carries a user name or password');
+      }
+      // A refreshed cookie on the redirect counts, and goes out on the next hop.
+      this.#adoptRefreshed(res, sent);
+      const headers = { ...req.headers };
+      // The token changed under us (a refresh on this redirect, or another call's relogin): send the current one.
+      if (sent !== undefined && this.#token !== sent && this.#token) {
+        const fresh = this.#baseHeaders(false, true, false);
+        if (fresh['cookie'] !== undefined) headers['cookie'] = fresh['cookie'];
+        if (fresh['authorization'] !== undefined && headers['authorization'] !== undefined) headers['authorization'] = fresh['authorization'];
+        sent = this.#token;
+      }
+      const method = req.method.toUpperCase();
+      const toGet = (res.status === 303 && method !== 'GET' && method !== 'HEAD') || ((res.status === 301 || res.status === 302) && method === 'POST');
+      if (toGet) {
+        delete headers['content-type'];
+        delete headers['x-csrf-token'];
+        const { body: _drop, ...rest } = req;
+        req = { ...rest, method: 'GET', headers };
+      } else {
+        req = { ...req, headers };
+      }
+      next.hash = '';
+      cur = next.href;
+    }
+  }
+
   async #relogin(rejected: string | undefined, signal: AbortSignalLike | undefined): Promise<void> {
     if (this.#token && this.#token !== rejected) return;
     if (!this.#login) {
@@ -965,13 +1069,17 @@ export class FrigateClient {
       const sent = this.#token;
       const headers = this.#baseHeaders(hasBody, true, write);
       if (fresh) headers['x-cache-bypass'] = '1';
-      const res = await this.#fetch(url, {
-        method,
-        headers,
-        ...(bodyText !== undefined ? { body: bodyText } : {}),
-        signal,
-        credentials: this.#credentials,
-      });
+      const res = await this.#fetchFollow(
+        url,
+        {
+          method,
+          headers,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+          signal,
+          credentials: this.#credentials,
+        },
+        sent,
+      );
       this.#adoptRefreshed(res, sent);
       if (res.ok) return res;
       const body = await readLimited(res);

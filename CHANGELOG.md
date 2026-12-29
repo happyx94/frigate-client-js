@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.2
+
+Security:
+
+- Redirects to another host no longer carry `headers` or `proxy` values. fetch followed redirects itself and only
+  dropped `Authorization` (and `Cookie` in Node) on the way, so a proxy service token or `proxy.secret` went to
+  whatever host the server redirected to. On a 307 or 308 the login body with the password went too, and outside
+  Node so did the cookie-mode token. Please upgrade if you set `headers`, `proxy` or `user`.
+
+Changed:
+
+- The client follows redirects by hand, only within the same scheme, host and port, like the Go, Rust and Swift
+  clients. Anything else fails with a `FrigateError` carrying the 3xx status. That includes a server that redirects
+  http to https: use the https URL as the base URL. A refreshed cookie on a same-origin redirect is kept.
+- In browsers the browser still follows redirects, since scripts can't see them, so a cross-origin target that
+  answers the CORS preflight can still get your headers there. Keep secrets out of browser code.
+- `FetchInit` has an optional `redirect` field, `"manual"` outside browsers. A custom fetch should hand back 3xx
+  responses as they came instead of following them; one that follows keeps the old behavior.
+
 ## 0.6.1
 
 Fixed:
