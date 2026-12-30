@@ -48,9 +48,10 @@ Also covered:
 
 - review items: `reviews`, `review`, `reviewForEvent`, `markReviewed`, `markUnreviewed`, `reviewSummary` (alert and
   detection counts for the last 24 hours and per day), `deleteReviews` (admin; also deletes the recordings in them)
-- events: `event`, `setSubLabel`, `setRecognizedLicensePlate`, `setDescription`, `retainEvent`, `deleteEvent`, manual
+- events: `event`, `setSubLabel`, `setRecognizedLicensePlate` (Frigate 0.16+), `setDescription`, `retainEvent`, `deleteEvent`, manual
   `createEvent` and `endEvent`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone)
-- filter values: `labels`, `subLabels`, `recognizedLicensePlates`
+- filter values: `labels`, `subLabels`, `recognizedLicensePlates` (plates need Frigate 0.16; older servers throw
+  an `UnsupportedError`)
 - media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip`, `latestFrame`, and URL helpers for links in
   notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
 - recordings: `recordings` (last hour by default; the client always sends both bounds because Frigate's own
@@ -123,6 +124,11 @@ queued and running exports. Each export has a `case_id`. Changing cases, filing 
 deleting need an admin; any user can start a batch into a new case. On older servers these calls throw an
 `UnsupportedError`, except `deleteExports`, which deletes one export at a time there, and `findExports`, which
 filters on the client. `exportThumbnail` fetches an export's preview image on any version.
+
+`deleteReviews` needs an admin and is permanent: it also deletes every recording segment that overlaps the review
+items, for all users. The tracked objects inside stay, but their clips stop playing since they come from those
+recordings. Snapshots stay. A review item that is still in progress (no end time yet) is deleted without its
+recordings, and Frigate writes it back on its next update.
 
 ## Auth
 

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.1
+
+Fixed:
+
+- `recognizedLicensePlates` throws an `UnsupportedError` on Frigate before 0.16 instead of a plain 404. That path
+  lands on the camera stream route there, which answers "Camera not found". `setRecognizedLicensePlate` does the
+  same on a server without the route.
+- `setRecognizedLicensePlate` throws a TypeError before sending for a plate over 100 characters or a score below 0,
+  above 1, NaN or Infinity, instead of a 422 from Frigate (a negative score used to be dropped quietly). A score of
+  0, null or undefined still leaves the score out.
+- `deleteReviews` rejects empty IDs and sends repeats once, like `deleteExports`.
+- Docs: `deleteReviews` also stops clips of the tracked objects in those items from playing (snapshots stay), and
+  an item still in progress is deleted without its recordings and comes back on Frigate's next update.
+
+Added:
+
+- `UnsupportedError.since`, the first Frigate version that has the feature.
+
 ## 0.7.0
 
 Added:

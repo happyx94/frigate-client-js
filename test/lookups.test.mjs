@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FrigateClient, FrigateError } from 'frigate-client';
+import { FrigateClient, FrigateError, UnsupportedError } from 'frigate-client';
 
 function fake(routes) {
   const calls = [];
@@ -117,4 +117,50 @@ test('setRecognizedLicensePlate and deleteReviews send the right bodies', async 
   assert.deepEqual(JSON.parse(calls[4].init.body), { ids: ['r1', 'r2'] });
   await assert.rejects(c.deleteReviews([]), TypeError);
   assert.equal(calls.length, 5);
+});
+
+test('plates throw UnsupportedError on Frigate before 0.16', async () => {
+  const cameraNotFound = () =>
+    new Response(JSON.stringify({ success: false, message: 'Camera not found' }), { status: 404 });
+  // 0.15 sends the plate list to the camera stream route; the plate edit has no route at all.
+  const { fetch } = fake({ 'GET /api/recognized_license_plates': cameraNotFound, 'GET /api/sub_labels': cameraNotFound });
+  const c = new FrigateClient('http://f', { fetch });
+  await assert.rejects(c.recognizedLicensePlates(), (e) => e instanceof UnsupportedError && e.since === '0.16' && /0\.16/.test(e.message));
+  await assert.rejects(c.setRecognizedLicensePlate('e1', 'ABC'), (e) => e instanceof UnsupportedError && e.since === '0.16');
+  // Only the plate list reads "Camera not found" as a missing route.
+  await assert.rejects(c.subLabels(), (e) => e instanceof FrigateError && !(e instanceof UnsupportedError));
+  const bare = new FrigateClient('http://f', { fetch: fake({}).fetch });
+  await assert.rejects(bare.recognizedLicensePlates(true), UnsupportedError);
+});
+
+test('setRecognizedLicensePlate checks the plate and score before sending', async () => {
+  const { fetch, calls } = fake({ 'POST /api/events/e1/recognized_license_plate': () => ({ success: true }) });
+  const c = new FrigateClient('http://f', { fetch });
+  await assert.rejects(c.setRecognizedLicensePlate('e1', 'A'.repeat(101)), TypeError);
+  // 100 code points is fine even when it is more UTF-16 units.
+  await c.setRecognizedLicensePlate('e1', '\u{1F697}'.repeat(100));
+  for (const s of [-0.1, 1.5, NaN, Infinity]) await assert.rejects(c.setRecognizedLicensePlate('e1', 'ABC', s), TypeError);
+  await c.setRecognizedLicensePlate('e1', '', 7);
+  await c.setRecognizedLicensePlate('e1', 'A'.repeat(100), 1);
+  assert.deepEqual(JSON.parse(calls[2].init.body), { recognizedLicensePlate: 'A'.repeat(100), recognizedLicensePlateScore: 1 });
+  for (const s of [null, -0]) {
+    await c.setRecognizedLicensePlate('e1', 'ABC', s);
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { recognizedLicensePlate: 'ABC' });
+  }
+  assert.equal(calls.length, 5);
+});
+
+test('deleteReviews sends repeats once and rejects empty IDs', async () => {
+  const { fetch, calls } = fake({ 'POST /api/reviews/delete': () => ({ success: true }) });
+  const c = new FrigateClient('http://f', { fetch });
+  await c.deleteReviews(['r1', 'r2', 'r1']);
+  assert.deepEqual(JSON.parse(calls[0].init.body), { ids: ['r1', 'r2'] });
+  await assert.rejects(c.deleteReviews(['r1', '']), TypeError);
+  assert.equal(calls.length, 1);
+});
+
+test('UnsupportedError defaults to 0.18', () => {
+  const e = new UnsupportedError('export cases');
+  assert.equal(e.since, '0.18');
+  assert.match(e.message, /0\.18 or newer/);
 });

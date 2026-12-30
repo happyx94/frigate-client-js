@@ -312,10 +312,14 @@ export interface BatchExportOptions {
 export class UnsupportedError extends Error {
   /** what needs the newer server, such as `"export cases"` */
   readonly feature: string;
-  constructor(feature: string, cause?: unknown) {
-    super(`frigate: ${feature} need Frigate 0.18 or newer`, cause === undefined ? undefined : { cause });
+  /** the first Frigate version that has it, such as `"0.18"` */
+  readonly since: string;
+  /** `since` defaults to `"0.18"`, the version most of these calls need. */
+  constructor(feature: string, cause?: unknown, since = '0.18') {
+    super(`frigate: ${feature} need Frigate ${since} or newer`, cause === undefined ? undefined : { cause });
     this.name = 'UnsupportedError';
     this.feature = feature;
+    this.since = since;
   }
 }
 
@@ -421,9 +425,20 @@ function isMissingRoute(err: unknown): boolean {
 
 // An older server's answer for a missing 0.18 route: FastAPI's bare 404, or a 405 where the new path
 // collides with GET /exports/{id}.
-function orUnsupported(feature: string, err: unknown): unknown {
-  if (isMissingRoute(err) || (err instanceof FrigateError && err.status === 405)) return new UnsupportedError(feature, err);
+function orUnsupported(feature: string, err: unknown, since = '0.18'): unknown {
+  if (isMissingRoute(err) || (err instanceof FrigateError && err.status === 405)) return new UnsupportedError(feature, err, since);
   return err;
+}
+
+// Frigate before 0.16 sends GET /recognized_license_plates to the camera stream route, which answers
+// 404 "Camera not found".
+function isCameraNotFound(err: unknown): boolean {
+  if (!(err instanceof FrigateError) || err.status !== 404) return false;
+  try {
+    return (JSON.parse(err.body) as { message?: unknown }).message === 'Camera not found';
+  } catch {
+    return false;
+  }
 }
 
 // Checks the IDs and drops repeats, keeping the order. Frigate compares how many exports it found
@@ -1285,14 +1300,26 @@ export class FrigateClient {
   }
 
   /**
-   * Sets the recognized license plate of a tracked object, with an optional score from 0 to 1. An empty
-   * string clears both. Needs the admin role. Frigate applies it in the background, so `event()` can
-   * show the old plate for a moment.
+   * Sets the recognized license plate of a tracked object, with an optional score above 0 and up to 1.
+   * An empty string clears both. A plate is at most 100 characters; a longer one or a score out of range
+   * throws a TypeError before sending. Needs the admin role. Frigate applies it in the background, so
+   * `event()` can show the old plate for a moment. Throws an `UnsupportedError` before Frigate 0.16.
    */
-  async setRecognizedLicensePlate(id: string, plate: string, score?: number, opts: CallOptions = {}): Promise<void> {
+  async setRecognizedLicensePlate(id: string, plate: string, score?: number | null, opts: CallOptions = {}): Promise<void> {
+    // Frigate counts characters as Python does, one per code point.
+    if ([...plate].length > 100) throw new TypeError('frigate: license plate is longer than 100 characters');
     const body: Record<string, unknown> = { recognizedLicensePlate: plate };
-    if (plate !== '' && score !== undefined && score > 0) body.recognizedLicensePlateScore = score;
-    await this.#action('POST', `/events/${enc(id)}/recognized_license_plate`, body, opts);
+    if (plate !== '' && score != null && score !== 0) {
+      if (!Number.isFinite(score) || score < 0 || score > 1) {
+        throw new TypeError('frigate: license plate score must be above 0 and at most 1');
+      }
+      body.recognizedLicensePlateScore = score;
+    }
+    try {
+      await this.#action('POST', `/events/${enc(id)}/recognized_license_plate`, body, opts);
+    } catch (err) {
+      throw orUnsupported('recognized license plates', err, '0.16');
+    }
   }
 
   /**
@@ -1311,10 +1338,18 @@ export class FrigateClient {
     return stringList(await this.getJSON<unknown>('/sub_labels', { split_joined: splitJoined ? 1 : undefined }, opts));
   }
 
-  /** Recognized license plates in use, sorted. `splitJoined` works as in `subLabels`. */
+  /**
+   * Recognized license plates in use, sorted. `splitJoined` works as in `subLabels`. Throws an
+   * `UnsupportedError` before Frigate 0.16.
+   */
   async recognizedLicensePlates(splitJoined = false, opts: CallOptions = {}): Promise<string[]> {
     const q = { split_joined: splitJoined ? 1 : undefined };
-    return stringList(await this.getJSON<unknown>('/recognized_license_plates', q, opts));
+    try {
+      return stringList(await this.getJSON<unknown>('/recognized_license_plates', q, opts));
+    } catch (err) {
+      if (isMissingRoute(err) || isCameraNotFound(err)) throw new UnsupportedError('recognized license plates', err, '0.16');
+      throw err;
+    }
   }
 
   /**
@@ -1394,12 +1429,14 @@ export class FrigateClient {
   }
 
   /**
-   * Deletes review items and the recording segments that overlap them, for every user. Needs the
-   * admin role. The tracked objects inside stay. Unknown IDs are ignored.
+   * Deletes review items for every user, along with every recording segment of that camera that
+   * overlaps them. The recordings are gone for good. The tracked objects inside stay, but their clips
+   * stop playing, since clips come from those recordings; snapshots stay. A review item still in
+   * progress (no end time yet) is deleted without its recordings, and Frigate writes it back on its
+   * next update. Needs the admin role. Unknown IDs are ignored and repeats are sent once.
    */
   async deleteReviews(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
-    if (!ids.length) throw new TypeError('frigate: no review IDs given');
-    await this.#action('POST', '/reviews/delete', { ids }, opts);
+    await this.#action('POST', '/reviews/delete', { ids: uniqueIDs('deleteReviews', ids) }, opts);
   }
 
   async #markReviewed(ids: readonly string[], reviewed: boolean, opts: CallOptions): Promise<void> {

@@ -1,6 +1,6 @@
 {
   "name": "frigate-client",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Unofficial client for the Frigate NVR HTTP API, with typed decoders for its MQTT and websocket messages. Zero dependencies.",
   "keywords": [
     "frigate",
