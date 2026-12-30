@@ -9,10 +9,14 @@
 // NODE_EXTRA_CA_CERTS at it. --mark-reviewed marks each saved alert as reviewed for the user the
 // script logs in as. Alerts still going, or over for less than 2 minutes (Frigate may not have
 // written the last seconds yet), are left for the next run. Times in file names are UTC.
+// Clips are cut from the camera's recordings for the alert's time span, so this works on Frigate
+// 0.14 and later (the review clip route only arrived in 0.18). They start at the keyframe at or
+// before the alert, so they can run a second or two long. When nothing was recorded, 0.17 and later
+// answer 400, 0.14 answers 500 and 0.15 and 0.16 send an empty file; all three count as no recording.
 // Don't run two copies on the same folder at once.
 
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, rename, rm } from 'node:fs/promises';
+import { access, mkdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -45,6 +49,10 @@ export async function saveAlertClips(frigate, dir, opts = {}) {
   const out = { saved: [], skipped: [], noRecording: [], failed: [], truncated: alerts.length >= LIMIT };
   for (const r of alerts) {
     if (r.end_time === null || r.end_time > now - SETTLE_SECONDS) continue;
+    if (!(r.end_time > r.start_time)) {
+      out.noRecording.push(r.id); // zero length, nothing to cut
+      continue;
+    }
     const file = join(dir, fileName(r));
     if (await exists(file)) {
       out.skipped.push(r.id);
@@ -52,14 +60,19 @@ export async function saveAlertClips(frigate, dir, opts = {}) {
     }
     const part = `${file}.part`;
     try {
-      const res = await frigate.reviewClip(r.id);
+      const res = await frigate.recordingClip(r.camera, r.start_time, r.end_time);
       await pipeline(Readable.fromWeb(/** @type {any} */ (res.body)), createWriteStream(part));
+      if ((await stat(part)).size === 0) {
+        await rm(part, { force: true });
+        out.noRecording.push(r.id); // Frigate 0.15 and 0.16 send an empty file when nothing was recorded
+        continue;
+      }
       await rename(part, file);
       out.saved.push(r.id);
     } catch (err) {
       await rm(part, { force: true });
-      // 400 or 404: no recording covers the alert (recording off, or already deleted)
-      if (err instanceof FrigateError && (err.status === 400 || err.status === 404)) {
+      // no recording covers the alert (recording off, or already deleted): 400 or 404, or 500 on 0.14
+      if (err instanceof FrigateError && (err.status === 400 || err.status === 404 || noClip500(err))) {
         out.noRecording.push(r.id);
         continue;
       }
@@ -74,6 +87,11 @@ export async function saveAlertClips(frigate, dir, opts = {}) {
     }
   }
   return out;
+}
+
+/** @param {FrigateError} err */
+function noClip500(err) {
+  return err.status === 500 && err.body.includes('Could not create clip');
 }
 
 // front_door_2026-12-30T08-15-02Z_1798618502.123-abc123.mp4: sorts by camera, then time.

@@ -119,8 +119,9 @@ test('save-alert-clips saves finished alerts, skips existing files and marks sav
         review('1798618502.123-abc', t),
         review('old', t - 100),
       ],
-      'GET /api/review/1798618502.123-abc/clip.mp4': () => new Response('mp4 data'),
-      'GET /api/review/gone/clip.mp4': () => new Response('{"message":"No recordings found."}', { status: 400 }),
+      [`GET /api/front_door/start/${t}/end/${t + 10}/clip.mp4`]: () => new Response('mp4 data'),
+      [`GET /api/front_door/start/${t + 40}/end/${t + 50}/clip.mp4`]: () =>
+        new Response('{"message":"No recordings found."}', { status: 400 }),
       'POST /api/reviews/viewed': () => ({ success: true }),
     });
     const existing = 'front_door_2026-12-30T08-13-22Z_old.mp4';
@@ -141,9 +142,14 @@ test('save-alert-clips saves finished alerts, skips existing files and marks sav
     assert.equal(await readFile(join(dir, existing), 'utf8'), 'already');
 
     assert.equal(calls.find((c) => c.path === '/api/review').query.after, String(now - 6 * 3600));
-    // still going, or ended less than 2 minutes ago: left for the next run
-    assert.equal(calls.some((c) => c.path === '/api/review/live/clip.mp4'), false);
-    assert.equal(calls.some((c) => c.path === '/api/review/fresh/clip.mp4'), false);
+    // One clip request per finished alert, cut from recordings (works before Frigate 0.18). Alerts still
+    // going or ended less than 2 minutes ago are left for the next run.
+    const clips = calls.filter((c) => c.path.endsWith('/clip.mp4')).map((c) => c.path);
+    assert.deepEqual(
+      clips.sort(),
+      [`/api/front_door/start/${t + 40}/end/${t + 50}/clip.mp4`, `/api/front_door/start/${t}/end/${t + 10}/clip.mp4`].sort(),
+    );
+    assert.equal(calls.some((c) => c.path.startsWith('/api/review/') && c.path.endsWith('/clip.mp4')), false);
     const mark = calls.find((c) => c.method === 'POST');
     assert.ok(mark, 'marked reviewed');
     assert.deepEqual(JSON.parse(mark.body).ids, ['1798618502.123-abc']);
@@ -166,8 +172,8 @@ test('save-alert-clips removes the partial file when a download breaks, and keep
       );
     const { client, calls } = frigateFake({
       'GET /api/review': () => [review('x', 1000), review('y', 900)],
-      'GET /api/review/x/clip.mp4': broken,
-      'GET /api/review/y/clip.mp4': () => new Response('ok'),
+      'GET /api/front_door/start/1000/end/1010/clip.mp4': broken,
+      'GET /api/front_door/start/900/end/910/clip.mp4': () => new Response('ok'),
       'POST /api/reviews/viewed': () => new Response('{"message":"forbidden"}', { status: 403 }),
     });
     const res = await saveAlertClips(client, dir, { markReviewed: true, now: 5000 });
@@ -183,6 +189,48 @@ test('save-alert-clips removes the partial file when a download breaks, and keep
     const again = await saveAlertClips(client, dir, { markReviewed: true, now: 5000 });
     assert.deepEqual(again.saved, []);
     assert.equal(calls.some((c) => c.method === 'POST'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('save-alert-clips uses each alert\'s own camera and counts a zero-length alert as no recording', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'fc-clips-'));
+  try {
+    const { client, calls } = frigateFake({
+      'GET /api/review': () => [
+        review('side', 2000.5, { camera: 'side yard', end_time: 2012.25 }),
+        review('zero', 1900, { end_time: 1900 }),
+      ],
+      'GET /api/side%20yard/start/2000.5/end/2012.25/clip.mp4': () => new Response('mp4'),
+    });
+    const res = await saveAlertClips(client, dir, { now: 5000 });
+    assert.deepEqual(res.saved, ['side']);
+    assert.deepEqual(res.noRecording, ['zero']);
+    assert.deepEqual(res.failed, []);
+    assert.equal(calls.filter((c) => c.path.endsWith('/clip.mp4')).length, 1);
+    assert.deepEqual(await readdir(dir), ['side_yard_1970-01-01T00-33-20Z_side.mp4']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('save-alert-clips counts what older Frigate sends for an empty range as no recording', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'fc-clips-'));
+  try {
+    const { client } = frigateFake({
+      'GET /api/review': () => [review('v15', 1000), review('v14', 900), review('broke', 800)],
+      // 0.15 and 0.16 stream an empty body, 0.14 answers 500 with this message
+      'GET /api/front_door/start/1000/end/1010/clip.mp4': () => new Response(''),
+      'GET /api/front_door/start/900/end/910/clip.mp4': () =>
+        new Response('{"success":false,"message":"Could not create clip from recordings"}', { status: 500 }),
+      'GET /api/front_door/start/800/end/810/clip.mp4': () => new Response('{"message":"disk full"}', { status: 500 }),
+    });
+    const res = await saveAlertClips(client, dir, { now: 5000 });
+    assert.deepEqual(res.saved, []);
+    assert.deepEqual(res.noRecording, ['v15', 'v14']);
+    assert.deepEqual(res.failed.map((f) => f.id), ['broke']);
+    assert.deepEqual(await readdir(dir), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
