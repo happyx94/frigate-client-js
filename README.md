@@ -261,6 +261,18 @@ client.on('message', (topic, payload) => {
 Handled topics: `events`, `reviews`, `tracked_object_update`, `triggers` and `available`. For Frigate's websocket
 at `/ws`, pass each frame to `decodeWS`.
 
+## Examples
+
+Two scripts in [examples/](https://github.com/happyx94/frigate-client-js/tree/main/examples) you can copy and run with Node 20+ after `npm install frigate-client`:
+
+- [alerts-to-ntfy.mjs](https://github.com/happyx94/frigate-client-js/blob/main/examples/alerts-to-ntfy.mjs) sends a push notification through [ntfy](https://ntfy.sh)
+  for each new alert, with the snapshot attached and, if you set `FRIGATE_PUBLIC_URL`, a link to the alert in
+  Frigate. It polls the REST API, so it needs no MQTT broker.
+- [save-alert-clips.mjs](https://github.com/happyx94/frigate-client-js/blob/main/examples/save-alert-clips.mjs) saves the MP4 of each alert from the last day to a
+  folder and skips the ones already there. Run it from cron to keep a copy of alerts off the Frigate box.
+
+Both are run against a fake Frigate in the test suite, so they stay in step with the client.
+
 ## Notes
 
 - Frigate sends times as float Unix seconds and so does this library (`start_time: 1734567889.9`). Use `toDate`
