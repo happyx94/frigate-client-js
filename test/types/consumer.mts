@@ -9,6 +9,12 @@ import {
   DEFAULT_MAX_RESPONSE_SIZE,
   isKnownSeverity,
   type TokenTransport,
+  type ReviewSummary,
+  type ReviewSummaryDay,
+  type ReviewSummaryQuery,
+  type TimelineEntry,
+  type TimelineClass,
+  type TimelineQuery,
   type Event,
   type ReviewSegment,
   type FrigateMessage,
@@ -100,3 +106,14 @@ try {
   if (e instanceof UnsupportedError) console.log(e.feature, e.cause);
 }
 void [kases, caseId, thumb];
+const summary: ReviewSummary = await c.reviewSummary({ cameras: ['cam'], timezone: 'Europe/Berlin' });
+const firstDay: ReviewSummaryDay | undefined = summary.days[0];
+const alerts: number = summary.last24Hours.total_alert;
+const tl: TimelineEntry[] = await c.timeline({ sourceIds: ['e1'], limit: 10 });
+const cls: TimelineClass | undefined = tl[0]?.class_type;
+const tq: TimelineQuery = { camera: 'cam' };
+const sq: ReviewSummaryQuery = { zones: ['yard'] };
+const names: string[] = [...(await c.labels('cam')), ...(await c.subLabels(true)), ...(await c.recognizedLicensePlates())];
+await c.setRecognizedLicensePlate('e1', 'ABC123', 0.9);
+await c.deleteReviews(['r1']);
+void [firstDay, alerts, cls, tq, sq, names];

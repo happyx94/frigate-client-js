@@ -93,6 +93,42 @@ test('manual event lifecycle', { skip }, async () => {
   });
 });
 
+test('lookups, timeline and review summary', { skip }, async () => {
+  const c = new FrigateClient(url);
+  const id = await c.createEvent('test_cam', 'package', { subLabel: 'Carol, Dave', duration: 5 });
+  await until(async () => (await c.labels()).includes('package'));
+  assert.ok((await c.labels('test_cam')).includes('package'));
+  await until(async () => (await c.subLabels()).includes('Carol, Dave'));
+  const split = await c.subLabels(true);
+  assert.ok(split.includes('Carol') && split.includes('Dave'));
+  assert.ok(Array.isArray(await c.recognizedLicensePlates()));
+
+  const tl = await until(async () => {
+    const t = await c.timeline({ sourceIds: [id] });
+    return t.length ? t : null;
+  });
+  assert.equal(tl[0].source_id, id);
+  assert.equal(tl[0].class_type, 'external');
+  assert.equal(tl[0].source, 'api');
+  assert.equal(typeof tl[0].timestamp, 'number');
+  assert.equal(tl[0].data.label, 'package');
+  assert.ok((await c.timeline({ camera: 'test_cam', limit: 5 })).length <= 5);
+
+  await c.setRecognizedLicensePlate(id, 'ABC123', 0.9);
+  await c.setRecognizedLicensePlate(id, '');
+
+  const s = await c.reviewSummary({ cameras: ['test_cam'] });
+  assert.equal(typeof s.last24Hours.total_alert, 'number');
+  for (const d of s.days) assert.match(d.day, /^\d{4}-\d{2}-\d{2}$/);
+  const none = await c.reviewSummary({ cameras: ['no_such_cam'] });
+  assert.deepEqual(none.days, []);
+  assert.equal(none.last24Hours.total_alert, 0);
+
+  await assert.rejects(c.deleteReviews([]), TypeError);
+  await c.endEvent(id).catch(() => {});
+  await c.deleteEvent(id);
+});
+
 test('recordings', { skip }, async () => {
   const c = new FrigateClient(url);
   // The test camera records 10 second segments; wait for a few to land.

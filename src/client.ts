@@ -1,5 +1,5 @@
 import { normalizeEvent, normalizeReview, toTimestamp } from './decode.js';
-import type { BatchExportResult, Event, Export, ExportCase, ExportJob, Recording, RecordingGap, RecordingSummaryDay, ReviewSegment, Severity, Stats } from './types.js';
+import type { BatchExportResult, Event, Export, ExportCase, ExportJob, Recording, RecordingGap, RecordingSummaryDay, ReviewCounts, ReviewSegment, ReviewSummary, ReviewSummaryDay, Severity, Stats, TimelineEntry } from './types.js';
 
 /** How much a call reads into memory by default: 64 MiB. See `ClientOptions.maxResponseSize`. */
 export const DEFAULT_MAX_RESPONSE_SIZE = 64 * 1024 * 1024;
@@ -200,6 +200,27 @@ export interface ReviewsQuery {
   reviewed?: boolean;
   after?: TimeInput;
   before?: TimeInput;
+  limit?: number;
+}
+
+/** Filters for `reviewSummary`. */
+export interface ReviewSummaryQuery {
+  cameras?: readonly string[];
+  /** Audio labels count only in `last24Hours`. */
+  labels?: readonly string[];
+  /** Frigate applies this to `last24Hours` only, not to the per-day counts. */
+  zones?: readonly string[];
+  /** IANA name such as `Europe/Berlin` for the day boundaries. Left out means UTC. */
+  timezone?: string;
+}
+
+/** Filters for `timeline`. */
+export interface TimelineQuery {
+  /** One camera. Left out means all cameras. An unknown camera gives an empty list. */
+  camera?: string;
+  /** Tracked object or manual event IDs. */
+  sourceIds?: readonly string[];
+  /** Frigate's default is 100. Frigate sorts oldest first before applying it. */
   limit?: number;
 }
 
@@ -496,6 +517,27 @@ function snapshotQuery(o: SnapshotOptions | undefined, crop: boolean): Query {
     crop: crop && o.crop ? 1 : undefined,
     height: o.height && o.height > 0 ? Math.round(o.height) : undefined,
     quality: o.quality && o.quality > 0 ? Math.round(o.quality) : undefined,
+  };
+}
+
+function stringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+
+function count(v: unknown): number {
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+  return Number.isFinite(n) ? n : 0;
+}
+
+// Frigate sends null sums when nothing matched.
+function reviewCounts(v: unknown): ReviewCounts {
+  const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  return {
+    ...o,
+    reviewed_alert: count(o.reviewed_alert),
+    reviewed_detection: count(o.reviewed_detection),
+    total_alert: count(o.total_alert),
+    total_detection: count(o.total_detection),
   };
 }
 
@@ -1242,6 +1284,57 @@ export class FrigateClient {
     await this.#action('PUT', `/events/${enc(id)}/end`, body, opts);
   }
 
+  /**
+   * Sets the recognized license plate of a tracked object, with an optional score from 0 to 1. An empty
+   * string clears both. Needs the admin role. Frigate applies it in the background, so `event()` can
+   * show the old plate for a moment.
+   */
+  async setRecognizedLicensePlate(id: string, plate: string, score?: number, opts: CallOptions = {}): Promise<void> {
+    const body: Record<string, unknown> = { recognizedLicensePlate: plate };
+    if (plate !== '' && score !== undefined && score > 0) body.recognizedLicensePlateScore = score;
+    await this.#action('POST', `/events/${enc(id)}/recognized_license_plate`, body, opts);
+  }
+
+  /**
+   * Labels that have tracked objects, on one camera or on all of them, sorted. A camera that isn't
+   * configured or allowed gives a 403 `FrigateError`.
+   */
+  async labels(camera?: string, opts: CallOptions = {}): Promise<string[]> {
+    return stringList(await this.getJSON<unknown>('/labels', { camera: camera || undefined }, opts));
+  }
+
+  /**
+   * Sub labels in use, sorted. Frigate stores several names on one object as `"Alice, Bob"`;
+   * `splitJoined` lists each name on its own instead.
+   */
+  async subLabels(splitJoined = false, opts: CallOptions = {}): Promise<string[]> {
+    return stringList(await this.getJSON<unknown>('/sub_labels', { split_joined: splitJoined ? 1 : undefined }, opts));
+  }
+
+  /** Recognized license plates in use, sorted. `splitJoined` works as in `subLabels`. */
+  async recognizedLicensePlates(splitJoined = false, opts: CallOptions = {}): Promise<string[]> {
+    const q = { split_joined: splitJoined ? 1 : undefined };
+    return stringList(await this.getJSON<unknown>('/recognized_license_plates', q, opts));
+  }
+
+  /**
+   * What happened to tracked objects and manual events, oldest first: seen, entered a zone, stopped,
+   * moved again, got an attribute, gone. Pass `sourceIds` for the story of specific objects. Frigate
+   * applies `limit` after sorting, so without `sourceIds` you get the oldest entries.
+   */
+  async timeline(q: TimelineQuery = {}, opts: CallOptions = {}): Promise<TimelineEntry[]> {
+    const query: Query = {
+      camera: q.camera || undefined,
+      source_id: q.sourceIds,
+      limit: q.limit && q.limit > 0 ? Math.floor(q.limit) : undefined,
+    };
+    const list = await this.getJSON<unknown>('/timeline', query, opts);
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((e): e is Record<string, unknown> => e !== null && typeof e === 'object')
+      .map((e) => ({ ...e, timestamp: toTimestamp(e.timestamp) ?? 0 }) as TimelineEntry);
+  }
+
   // Review
 
   /** Review items, newest first. */
@@ -1281,6 +1374,32 @@ export class FrigateClient {
   /** Clears the reviewed mark for the current user. */
   async markUnreviewed(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
     await this.#markReviewed(ids, false, opts);
+  }
+
+  /**
+   * Counts of alerts and detections for the last 24 hours and for each day that has review items,
+   * newest day first. The reviewed counts are for the current user. `timezone` sets where days begin.
+   */
+  async reviewSummary(q: ReviewSummaryQuery = {}, opts: CallOptions = {}): Promise<ReviewSummary> {
+    const query: Query = { cameras: q.cameras, labels: q.labels, zones: q.zones, timezone: q.timezone || 'utc' };
+    const m = await this.getJSON<unknown>('/review/summary', query, opts);
+    const out: ReviewSummary = { last24Hours: reviewCounts(undefined), days: [] };
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return out;
+    for (const [k, v] of Object.entries(m as Record<string, unknown>)) {
+      if (k === 'last24Hours') out.last24Hours = reviewCounts(v);
+      else if (/^\d{4}-\d{2}-\d{2}$/.test(k)) out.days.push({ ...reviewCounts(v), day: k } as ReviewSummaryDay);
+    }
+    out.days.sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0));
+    return out;
+  }
+
+  /**
+   * Deletes review items and the recording segments that overlap them, for every user. Needs the
+   * admin role. The tracked objects inside stay. Unknown IDs are ignored.
+   */
+  async deleteReviews(ids: readonly string[], opts: CallOptions = {}): Promise<void> {
+    if (!ids.length) throw new TypeError('frigate: no review IDs given');
+    await this.#action('POST', '/reviews/delete', { ids }, opts);
   }
 
   async #markReviewed(ids: readonly string[], reviewed: boolean, opts: CallOptions): Promise<void> {

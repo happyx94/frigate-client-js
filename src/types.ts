@@ -145,6 +145,54 @@ export interface RecordingSummaryHour {
   [key: string]: unknown;
 }
 
+/** Alert and detection counts from `reviewSummary`. Reviewed counts are for the current user. */
+export interface ReviewCounts {
+  reviewed_alert: number;
+  reviewed_detection: number;
+  total_alert: number;
+  total_detection: number;
+  [key: string]: unknown;
+}
+
+/** One day from `reviewSummary`. */
+export interface ReviewSummaryDay extends ReviewCounts {
+  /** YYYY-MM-DD in the requested time zone */
+  day: string;
+}
+
+/** Result of `reviewSummary`. */
+export interface ReviewSummary {
+  last24Hours: ReviewCounts;
+  /** newest day first */
+  days: ReviewSummaryDay[];
+}
+
+/** What a timeline entry records. */
+export type TimelineClass =
+  | 'visible'
+  | 'entered_zone'
+  | 'active'
+  | 'stationary'
+  | 'attribute'
+  | 'gone'
+  | 'heard'
+  | 'external'
+  | (string & {});
+
+/** One entry from `timeline`. */
+export interface TimelineEntry {
+  timestamp: Timestamp;
+  camera: string;
+  /** `tracked_object`, `audio` or `api` (manual events) */
+  source: string;
+  /** the tracked object or event ID */
+  source_id: string;
+  class_type: TimelineClass;
+  /** label, sub_label, box (relative), region, zones, attribute; depends on `class_type` */
+  data: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 /** A time range with no recordings, from `recordingGaps`. */
 export interface RecordingGap {
   start_time: Timestamp;

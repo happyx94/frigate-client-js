@@ -25,6 +25,8 @@ export {
   type TimeInput,
   type EventsQuery,
   type ReviewsQuery,
+  type ReviewSummaryQuery,
+  type TimelineQuery,
   type RecordingsQuery,
   type RecordingGapsQuery,
   type SnapshotOptions,

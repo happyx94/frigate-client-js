@@ -46,8 +46,11 @@ for (const e of events) {
 
 Also covered:
 
-- review items: `reviews`, `review`, `reviewForEvent`, `markReviewed`, `markUnreviewed`
-- events: `event`, `setSubLabel`, `setDescription`, `retainEvent`, `deleteEvent`, manual `createEvent` and `endEvent`
+- review items: `reviews`, `review`, `reviewForEvent`, `markReviewed`, `markUnreviewed`, `reviewSummary` (alert and
+  detection counts for the last 24 hours and per day), `deleteReviews` (admin; also deletes the recordings in them)
+- events: `event`, `setSubLabel`, `setRecognizedLicensePlate`, `setDescription`, `retainEvent`, `deleteEvent`, manual
+  `createEvent` and `endEvent`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone)
+- filter values: `labels`, `subLabels`, `recognizedLicensePlates`
 - media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip`, `latestFrame`, and URL helpers for links in
   notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
 - recordings: `recordings` (last hour by default; the client always sends both bounds because Frigate's own
@@ -59,6 +62,19 @@ Also covered:
 - export cases (Frigate 0.18): `exportCases`, `startExports`, `findExports`, `assignExports`, `deleteExports`,
   `exportCaseArchive`, see [Export cases](#export-cases)
 - `stats`, `config`, `cameraNames`, `version`
+
+Unreviewed alerts in the last 24 hours, and the story of one object:
+
+```ts
+const { last24Hours: c } = await frigate.reviewSummary({ cameras: ['front_door'] });
+console.log(c.total_alert - c.reviewed_alert);
+
+if (events[0]) {
+  for (const t of await frigate.timeline({ sourceIds: [events[0].id] })) {
+    console.log(toDate(t.timestamp), t.class_type, t.data.zones ?? '');
+  }
+}
+```
 
 For anything else, `getJSON(path, query)` and `request(method, path, { query, body })` send an authenticated
 request to any API path. Every network method takes an optional `{ signal }` last (`request` takes it in its

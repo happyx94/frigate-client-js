@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+Added:
+
+- `reviewSummary` returns alert and detection counts, reviewed and total, for the last 24 hours and for each day
+  that has review items, newest day first. Takes cameras, labels, zones and a time zone. Frigate applies zones and
+  audio labels to the 24 hour counts only.
+  Null sums from Frigate come back as 0.
+- `timeline` lists what happened to tracked objects and manual events, oldest first, by camera or by object ID.
+  Frigate applies `limit` after sorting, so without object IDs it returns the oldest entries.
+- `labels`, `subLabels` and `recognizedLicensePlates` list the values in use, for filter menus. `splitJoined`
+  splits sub labels and plates that Frigate stores joined, like `"Alice, Bob"`.
+- `setRecognizedLicensePlate` sets or clears an object's plate, like `setSubLabel` does for names.
+- `deleteReviews` deletes review items and their overlapping recordings. Needs the admin role.
+
 ## 0.6.2
 
 Security:
