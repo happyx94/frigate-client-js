@@ -18,3 +18,7 @@ npm test
 ```
 
 `npm run test:integration` needs a running Frigate server. The `integration` job in `.github/workflows/ci.yml` shows how CI starts one.
+
+## Security
+
+Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
