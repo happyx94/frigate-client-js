@@ -26,8 +26,8 @@ function frigateFake(routes) {
     const u = new URL(url);
     calls.push({ method: init.method, path: u.pathname, query: Object.fromEntries(u.searchParams), body: init.body });
     const h = routes[`${init.method} ${u.pathname}`];
-    // A clip path nobody expected is a path or time format bug. Answer 418, not a 404 that the example
-    // would count as no recording.
+    // A clip path nobody expected is a path or time format bug. Answer 418 so it can't pass for any
+    // answer the example knows.
     const miss = /\/start\/.*\/clip\.mp4$/.test(u.pathname)
       ? new Response('unexpected clip path', { status: 418 })
       : new Response('{"detail":"Not Found"}', { status: 404 });
@@ -225,17 +225,19 @@ test('save-alert-clips counts what older Frigate sends for an empty range as no 
   const dir = await mkdtemp(join(tmpdir(), 'fc-clips-'));
   try {
     const { client } = frigateFake({
-      'GET /api/review': () => [review('v15', 1000), review('v14', 900), review('broke', 800)],
+      'GET /api/review': () => [review('v15', 1000), review('v14', 900), review('broke', 800), review('lost', 700)],
       // 0.15 and 0.16 stream an empty body, 0.14 answers 500 with this message
       'GET /api/front_door/start/1000/end/1010/clip.mp4': () => new Response(''),
       'GET /api/front_door/start/900/end/910/clip.mp4': () =>
         new Response('{"success":false,"message":"Could not create clip from recordings"}', { status: 500 }),
       'GET /api/front_door/start/800/end/810/clip.mp4': () => new Response('{"message":"disk full"}', { status: 500 }),
+      // no Frigate version answers 404 for an empty range: a wrong URL or proxy, so a failure
+      'GET /api/front_door/start/700/end/710/clip.mp4': () => new Response('{"detail":"Not Found"}', { status: 404 }),
     });
     const res = await saveAlertClips(client, dir, { now: 5000 });
     assert.deepEqual(res.saved, []);
     assert.deepEqual(res.noRecording, ['v15', 'v14']);
-    assert.deepEqual(res.failed.map((f) => f.id), ['broke']);
+    assert.deepEqual(res.failed.map((f) => f.id), ['broke', 'lost']);
     assert.deepEqual(await readdir(dir), []);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -13,7 +13,7 @@
 // 0.14 and later (the review clip route only arrived in 0.18). The span is widened to whole seconds,
 // which every version accepts, and the clip starts at the keyframe at or before it, so clips can run
 // a second or two long. When nothing was recorded, 0.17 and later answer 400, 0.14 answers 500 and 0.15 and
-// 0.16 send an empty file; all three count as no recording.
+// 0.16 send an empty file; all three count as no recording. Anything else, 404 included, is a failure.
 // Don't run two copies on the same folder at once.
 
 import { createWriteStream } from 'node:fs';
@@ -74,8 +74,9 @@ export async function saveAlertClips(frigate, dir, opts = {}) {
       out.saved.push(r.id);
     } catch (err) {
       await rm(part, { force: true });
-      // no recording covers the alert (recording off, or already deleted): 400 or 404, or 500 on 0.14
-      if (err instanceof FrigateError && (err.status === 400 || err.status === 404 || noClip500(err))) {
+      // No recording covers the alert (recording off, or already deleted): 400, or 500 on 0.14. No
+      // version answers 404 for an empty range, so a 404 is a wrong URL or proxy and counts as failed.
+      if (err instanceof FrigateError && (err.status === 400 || noClip500(err))) {
         out.noRecording.push(r.id);
         continue;
       }
