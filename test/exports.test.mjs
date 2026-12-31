@@ -223,3 +223,20 @@ test('exportVideo streams past the cap from outside /api', async () => {
   assert.equal(calls[0].init.headers['x-cache-bypass'], undefined);
   assert.throws(() => c.exportVideoURL({ id: 'n', video_path: '' }), TypeError);
 });
+
+test('waitForExport: a timeout or interval past the timer limit does not fire at once', async () => {
+  // setTimeout fires at once for Infinity or anything over 2^31-1 ms.
+  for (const timeoutMs of [Infinity, 2 ** 31, 30 * 24 * 3600 * 1000]) {
+    const { fetch } = fake({ 'GET /api/exports/cam_l': [() => exp('cam_l', true), () => exp('cam_l', true), () => exp('cam_l', false)] });
+    const c = new FrigateClient('http://f', { fetch });
+    const e = await c.waitForExport('cam_l', { intervalMs: 5, timeoutMs });
+    assert.equal(e.in_progress, false, `timeoutMs ${timeoutMs}`);
+  }
+  const { fetch, calls } = fake({ 'GET /api/exports/cam_i': () => exp('cam_i', true) });
+  const c = new FrigateClient('http://f', { fetch });
+  const ac = new AbortController();
+  const p = c.waitForExport('cam_i', { intervalMs: Infinity, signal: ac.signal });
+  setTimeout(() => ac.abort(new Error('stop')), 50);
+  await assert.rejects(p, /stop/);
+  assert.ok(calls.length <= 2, `polled ${calls.length} times in 50 ms`);
+});

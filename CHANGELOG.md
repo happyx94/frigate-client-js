@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Fixed:
+
+- `waitForExport` with `timeoutMs: Infinity`, or any timeout over 2^31-1 ms (about 24.8 days), threw
+  `ExportTimeoutError` right away, because setTimeout fires at once past that limit. Infinity now means no limit, and
+  a longer one is checked between polls. `intervalMs: Infinity` no longer polls in a tight loop.
+
 Examples:
 
 - `save-alert-clips` counts a 404 as a failure instead of no recording. No Frigate version answers 404 for a

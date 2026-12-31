@@ -513,10 +513,13 @@ const timers = globalThis as unknown as {
   clearTimeout(id: unknown): void;
 };
 
+// setTimeout fires at once for anything over 2^31-1 ms (about 24.8 days), Infinity included.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 function sleep(ms: number, signal: AbortSignalLike | undefined): Promise<void> {
   let timer: unknown;
   const p = new Promise<void>((resolve) => {
-    timer = timers.setTimeout(resolve, ms);
+    timer = timers.setTimeout(resolve, Math.min(ms, MAX_TIMER_MS));
   });
   return raceSignal(p, signal).finally(() => timers.clearTimeout(timer));
 }
@@ -1704,8 +1707,9 @@ export class FrigateClient {
    */
   async waitForExport(id: string, o: WaitOptions = {}): Promise<Export> {
     const interval = o.intervalMs !== undefined && o.intervalMs > 0 ? o.intervalMs : 1000;
-    const limit = o.timeoutMs !== undefined && o.timeoutMs >= 0 ? o.timeoutMs : undefined;
-    if (limit === undefined || !Controller) return this.#pollExport(id, interval, limit, o.signal);
+    const limit = o.timeoutMs !== undefined && o.timeoutMs >= 0 && o.timeoutMs !== Infinity ? o.timeoutMs : undefined;
+    // A limit too long for one timer is still checked between polls.
+    if (limit === undefined || limit > MAX_TIMER_MS || !Controller) return this.#pollExport(id, interval, limit, o.signal);
     const timeout = new ExportTimeoutError(id, limit);
     const ctl = new Controller();
     const outer = o.signal as SignalLike | undefined;
