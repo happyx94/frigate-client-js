@@ -210,7 +210,7 @@ test('media: bytes, options and URLs', async () => {
   assert.equal(await clip.text(), 'mp4data');
   assert.equal(c.snapshotURL('e 1', { boundingBox: true }), 'http://f:5000/api/events/e%201/snapshot.jpg?bbox=1');
   assert.equal(c.clipURL('e1'), 'http://f:5000/api/events/e1/clip.mp4');
-  assert.equal(c.recordingClipURL('front door', 100, new Date(200500)), 'http://f:5000/api/front%20door/start/100/end/200.5/clip.mp4');
+  assert.equal(c.recordingClipURL('front door', 100, new Date(200500)), 'http://f:5000/api/front%20door/start/100.0/end/200.5/clip.mp4');
   assert.equal(c.url('review', { cameras: ['a', 'b'], x: undefined }), 'http://f:5000/api/review?cameras=a%2Cb');
 });
 
@@ -315,7 +315,7 @@ test('recordingGaps sends both bounds, cameras and a whole-second scale', async 
 
 test('recordingClip streams the range and refuses a bad one', async () => {
   const big = 'x'.repeat(5000);
-  const { fetch, calls } = fake({ 'GET /api/front%20door/start/100/end/200.5/clip.mp4': () => new Response(big) });
+  const { fetch, calls } = fake({ 'GET /api/front%20door/start/100.0/end/200.5/clip.mp4': () => new Response(big) });
   const c = new FrigateClient('http://f', { fetch, maxResponseSize: 100 });
   const res = await c.recordingClip('front door', 100, new Date(200500));
   assert.equal((await res.text()).length, 5000);
@@ -323,6 +323,21 @@ test('recordingClip streams the range and refuses a bad one', async () => {
   await assert.rejects(c.recordingClip('front door', 200, 200), TypeError);
   await assert.rejects(c.recordingClip('front door', 300, 200), TypeError);
   await assert.rejects(c.recordingClip('front door', Number.NaN, 200), TypeError);
+  assert.equal(calls.length, 1);
+});
+
+test('clip paths send both times whole or both with a decimal point, as Frigate 0.14 needs', () => {
+  const c = new FrigateClient('http://f');
+  const p = (a, b) => c.recordingClipURL('cam', a, b).replace('http://f/api/cam', '');
+  assert.equal(p(100, 200), '/start/100/end/200/clip.mp4');
+  assert.equal(p(100.5, 200.25), '/start/100.5/end/200.25/clip.mp4');
+  assert.equal(p(100, 200.25), '/start/100.0/end/200.25/clip.mp4');
+  assert.equal(p(100.5, 200), '/start/100.5/end/200.0/clip.mp4');
+});
+
+test('recordingClip gives a whole end a decimal point when the start has one', async () => {
+  const { fetch, calls } = fake({ 'GET /api/cam/start/100.5/end/200.0/clip.mp4': () => new Response('mp4') });
+  await new FrigateClient('http://f', { fetch }).recordingClip('cam', 100.5, 200);
   assert.equal(calls.length, 1);
 });
 

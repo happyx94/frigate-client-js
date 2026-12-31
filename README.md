@@ -52,8 +52,8 @@ Also covered:
   `createEvent` and `endEvent`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone)
 - filter values: `labels`, `subLabels`, `recognizedLicensePlates` (plates need Frigate 0.16; older servers throw
   an `UnsupportedError`)
-- media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip`, `latestFrame`, and URL helpers for links in
-  notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
+- media: `eventSnapshot`, `eventThumbnail`, `eventClip`, `reviewClip` (Frigate 0.18+), `latestFrame`, and URL
+  helpers for links in notifications (`snapshotURL`, `clipURL`, `recordingClipURL`)
 - recordings: `recordings` (last hour by default; the client always sends both bounds because Frigate's own
   defaults are fixed at server start), `recordingsSummary` (recorded hours per day), `recordingDays`,
   `recordingGaps` (time ranges with nothing recorded, Frigate 0.17+) and `recordingClip` (an MP4 of any range)
@@ -286,8 +286,9 @@ Both are run against a fake Frigate in the test suite, so they stay in step with
   through as sent. `isKnownSeverity` checks for the two this version knows.
 - Calls that read a whole body (JSON, snapshots, thumbnails, the latest frame, the version) stop at 64 MiB by
   default and throw a `TooLargeError`. Change it with `maxResponseSize`; clips, export videos and `request()` are not capped.
-- `recordingClip` copies the stream without re-encoding, so it starts at the keyframe at or before `start`. Frigate
-  answers 400 when nothing was recorded in the range.
+- `recordingClip` copies the stream without re-encoding, so it starts at the keyframe at or before `start`. When
+  nothing was recorded in the range, Frigate 0.17 and later answer 400, 0.15 and 0.16 send an empty 200 and 0.14 a
+  500. `reviewClip` needs Frigate 0.18; on older servers use `recordingClip` with the item's start and end.
 - Frigate 0.18.4 answers 500 to `GET /exports/{id}` for an export that is in a case, because it can't encode the
   case's dates. `export` and `waitForExport` then find the export in the list instead.
 - Review marks are per user. Frigate queues its database writes, so a mark can take a few seconds to show up in

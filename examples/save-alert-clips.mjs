@@ -10,9 +10,10 @@
 // script logs in as. Alerts still going, or over for less than 2 minutes (Frigate may not have
 // written the last seconds yet), are left for the next run. Times in file names are UTC.
 // Clips are cut from the camera's recordings for the alert's time span, so this works on Frigate
-// 0.14 and later (the review clip route only arrived in 0.18). They start at the keyframe at or
-// before the alert, so they can run a second or two long. When nothing was recorded, 0.17 and later
-// answer 400, 0.14 answers 500 and 0.15 and 0.16 send an empty file; all three count as no recording.
+// 0.14 and later (the review clip route only arrived in 0.18). The span is widened to whole seconds,
+// which every version accepts, and the clip starts at the keyframe at or before it, so clips can run
+// a second or two long. When nothing was recorded, 0.17 and later answer 400, 0.14 answers 500 and 0.15 and
+// 0.16 send an empty file; all three count as no recording.
 // Don't run two copies on the same folder at once.
 
 import { createWriteStream } from 'node:fs';
@@ -60,7 +61,9 @@ export async function saveAlertClips(frigate, dir, opts = {}) {
     }
     const part = `${file}.part`;
     try {
-      const res = await frigate.recordingClip(r.camera, r.start_time, r.end_time);
+      // Whole seconds, widened outward. Frigate 0.14 only takes two whole times or two with a decimal
+      // point, and whole ones work on every version.
+      const res = await frigate.recordingClip(r.camera, Math.floor(r.start_time), Math.ceil(r.end_time));
       await pipeline(Readable.fromWeb(/** @type {any} */ (res.body)), createWriteStream(part));
       if ((await stat(part)).size === 0) {
         await rm(part, { force: true });

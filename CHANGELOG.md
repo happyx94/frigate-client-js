@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.2
+
+Fixed:
+
+- `recordingClip` and `recordingClipURL` send a whole time as `1766900000.0` when the other one has a fraction.
+  Frigate 0.14 only routes two whole times or two with a decimal point, so a mix got a 404 there. `startExport`
+  formats its times the same way, though exports still need Frigate 0.15.
+
+Docs:
+
+- `reviewClip` needs Frigate 0.18. The 400 for a clip range with nothing recorded is 0.17 and later; 0.15 and 0.16
+  send an empty 200 and 0.14 a 500.
+
+Examples:
+
+- The `save-alert-clips` example widens each alert to whole seconds, so it works on 0.14 whatever the library
+  version.
+
 ## 0.7.1
 
 Fixed:

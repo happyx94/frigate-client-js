@@ -390,6 +390,15 @@ function ts(t: TimeInput): string {
   return String(n);
 }
 
+// A start and end for a /start/{start}/end/{end} path. Frigate 0.14 routes those only when both are
+// whole or both have a decimal point; a whole start with a fractional end matched neither and got a
+// 404. So when they differ, the whole one gets a ".0".
+function pathTimes(s: string, e: string): [string, string] {
+  const sd = s.includes('.');
+  if (sd === e.includes('.')) return [s, e];
+  return sd ? [s, `${e}.0`] : [`${s}.0`, e];
+}
+
 // Unix seconds of 10000-01-01T00:00:00Z.
 const YEAR_10000 = 253402300800;
 
@@ -1516,21 +1525,24 @@ export class FrigateClient {
    * `recordingClip` checks that, this does not.
    */
   recordingClipURL(camera: string, start: TimeInput, end: TimeInput): string {
-    return this.url(`/${enc(camera)}/start/${ts(start)}/end/${ts(end)}/clip.mp4`);
+    const [s, e] = pathTimes(ts(start), ts(end));
+    return this.url(`/${enc(camera)}/start/${s}/end/${e}/clip.mp4`);
   }
 
   /**
    * An MP4 of a camera's recordings between two times, as a response; read `body` as a stream or call
-   * `arrayBuffer()`. Not capped by `maxResponseSize`. Frigate answers 400 when nothing was recorded in
-   * the range. The stream is copied without re-encoding, so the clip starts at the keyframe at or
-   * before `start` and can run a little long. Frigate starts sending before the clip is done, so a
-   * failure part way through shows up as a short file rather than an error.
+   * `arrayBuffer()`. Not capped by `maxResponseSize`. When nothing was recorded in the range, Frigate
+   * 0.17 and later answer 400, 0.15 and 0.16 send an empty 200, and 0.14 answers 500. The stream is
+   * copied without re-encoding, so the clip starts at the keyframe at or before `start` and can run a
+   * little long. From 0.15 Frigate starts sending before the clip is done, so a failure part way
+   * through shows up as a short file rather than an error.
    */
   async recordingClip(camera: string, start: TimeInput, end: TimeInput, opts: CallOptions = {}): Promise<ResponseLike> {
     const s = ts(start);
     const e = ts(end);
     if (!(Number(e) > Number(s))) throw new TypeError('frigate: recordingClip needs an end after the start');
-    return this.request('GET', `/${enc(camera)}/start/${s}/end/${e}/clip.mp4`, { signal: opts.signal });
+    const [ps, pe] = pathTimes(s, e);
+    return this.request('GET', `/${enc(camera)}/start/${ps}/end/${pe}/clip.mp4`, { signal: opts.signal });
   }
 
   // Exports
@@ -1625,7 +1637,8 @@ export class FrigateClient {
       if (v !== undefined && versionBefore(v, 0, 18)) throw new UnsupportedError('export cases');
       body.export_case_id = o.caseId;
     }
-    const tail = `/${enc(camera)}/start/${s}/end/${e}`;
+    const [ps, pe] = pathTimes(String(s), String(e));
+    const tail = `/${enc(camera)}/start/${ps}/end/${pe}`;
     if (o.timelapse) {
       try {
         return await this.#startExport(`/export/custom${tail}`, body, opts);
@@ -1930,7 +1943,10 @@ export class FrigateClient {
     return this.url(`/events/${enc(id)}/clip.mp4`);
   }
 
-  /** The MP4 clip of a review item as a response. */
+  /**
+   * The MP4 clip of a review item as a response. Needs Frigate 0.18; older servers answer 404. For
+   * those, cut the item's time span with `recordingClip`.
+   */
   reviewClip(id: string, opts: CallOptions = {}): Promise<ResponseLike> {
     return this.request('GET', `/review/${enc(id)}/clip.mp4`, { signal: opts.signal });
   }

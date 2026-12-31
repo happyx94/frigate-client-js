@@ -49,7 +49,7 @@ test('exports and export read fresh JSON', async () => {
 
 test('startExport sends the body and returns the ID', async () => {
   const { fetch, calls } = fake({
-    'POST /api/export/front%20door/start/1700000000/end/1700000030.5': () =>
+    'POST /api/export/front%20door/start/1700000000.0/end/1700000030.5': () =>
       json({ success: true, message: 'Export queued.', export_id: 'front_door_abc123', status: 'queued' }, 202),
   });
   const c = new FrigateClient('http://f', { fetch });
@@ -57,6 +57,15 @@ test('startExport sends the body and returns the ID', async () => {
   assert.equal(id, 'front_door_abc123');
   assert.deepEqual(calls[0].body, { source: 'preview', name: 'Porch' });
   assert.equal(calls[0].init.headers['x-csrf-token'], '1');
+});
+
+test('startExport gives a whole end a decimal point when the start has one', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/export/cam/start/1700000000.5/end/1700000030.0': () =>
+      json({ success: true, message: 'Export queued.', export_id: 'cam_x', status: 'queued' }, 202),
+  });
+  assert.equal(await new FrigateClient('http://f', { fetch }).startExport('cam', 1700000000.5, 1700000030), 'cam_x');
+  assert.equal(calls.length, 1);
 });
 
 test('startExport checks the range before sending', async () => {

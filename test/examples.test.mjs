@@ -26,7 +26,12 @@ function frigateFake(routes) {
     const u = new URL(url);
     calls.push({ method: init.method, path: u.pathname, query: Object.fromEntries(u.searchParams), body: init.body });
     const h = routes[`${init.method} ${u.pathname}`];
-    const r = h ? await h(u) : new Response('{"detail":"Not Found"}', { status: 404 });
+    // A clip path nobody expected is a path or time format bug. Answer 418, not a 404 that the example
+    // would count as no recording.
+    const miss = /\/start\/.*\/clip\.mp4$/.test(u.pathname)
+      ? new Response('unexpected clip path', { status: 418 })
+      : new Response('{"detail":"Not Found"}', { status: 404 });
+    const r = h ? await h(u) : miss;
     return r instanceof Response ? r : new Response(JSON.stringify(r), { headers: { 'content-type': 'application/json' } });
   };
   return { client: new FrigateClient('http://frigate:5000', { fetch }), calls };
@@ -202,7 +207,8 @@ test('save-alert-clips uses each alert\'s own camera and counts a zero-length al
         review('side', 2000.5, { camera: 'side yard', end_time: 2012.25 }),
         review('zero', 1900, { end_time: 1900 }),
       ],
-      'GET /api/side%20yard/start/2000.5/end/2012.25/clip.mp4': () => new Response('mp4'),
+      // widened to whole seconds, which Frigate 0.14 takes
+      'GET /api/side%20yard/start/2000/end/2013/clip.mp4': () => new Response('mp4'),
     });
     const res = await saveAlertClips(client, dir, { now: 5000 });
     assert.deepEqual(res.saved, ['side']);
