@@ -339,3 +339,16 @@ test('export thumbnail and case archive', async () => {
   // A case with nothing finished is Frigate's own 404, not an old server.
   await assert.rejects(c.exportCaseArchive('empty'), (err) => isNotFound(err) && !(err instanceof UnsupportedError));
 });
+
+test('startExports sends stream only when set', async () => {
+  const { fetch, calls } = fake({
+    'POST /api/exports/batch': () =>
+      json({ export_case_id: null, export_ids: ['cam_a'], results: [{ camera: 'cam', export_id: 'cam_a', success: true, status: 'queued', error: null, item_index: 0, client_item_id: null }] }, 202),
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  const items = [{ camera: 'cam', start: 100, end: 200 }];
+  await c.startExports(items, { stream: 'auto' });
+  assert.equal(calls[0].body.stream, 'auto');
+  await c.startExports(items);
+  assert.equal('stream' in calls[1].body, false);
+});

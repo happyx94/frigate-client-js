@@ -37,6 +37,7 @@ export {
   type ExportCaseUpdate,
   type BatchExportItem,
   type BatchExportOptions,
+  type ExportStream,
 } from './client.js';
 export {
   decodeMQTT,

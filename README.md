@@ -48,7 +48,7 @@ Also covered:
 
 - review items: `reviews`, `review`, `reviewForEvent`, `markReviewed`, `markUnreviewed`, `reviewSummary` (alert and
   detection counts for the last 24 hours and per day), `deleteReviews` (admin; also deletes the recordings in them)
-- events: `event`, `setSubLabel`, `setRecognizedLicensePlate` (Frigate 0.16+), `setDescription`, `retainEvent`, `deleteEvent`, manual
+- events: `event`, `setSubLabel`, `setRecognizedLicensePlate` (Frigate 0.16+), `setDescription`, `retainEvent` (removed in Frigate 0.19), `deleteEvent`, manual
   `createEvent` and `endEvent`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone)
 - filter values: `labels`, `subLabels`, `recognizedLicensePlates` (plates need Frigate 0.16; older servers throw
   an `UnsupportedError`)
@@ -100,6 +100,8 @@ await frigate.deleteExport(id);
 `waitForExport` throws an `ExportTimeoutError` when `timeoutMs` runs out, an `ExportFailedError` when Frigate 0.18
 reports the job failed, and stops when `signal` aborts. Renaming and deleting need an admin. Frigate 0.18 moved
 timelapse, delete and the export jobs to new endpoints; the client falls back to the older ones by itself.
+On Frigate 0.19, `stream: 'sub'` (or `'main'`, `'auto'`) picks the recorded stream for `startExport` and
+`startExports`. Older servers ignore it.
 
 ### Export cases
 

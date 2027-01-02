@@ -240,3 +240,21 @@ test('waitForExport: a timeout or interval past the timer limit does not fire at
   await assert.rejects(p, /stop/);
   assert.ok(calls.length <= 2, `polled ${calls.length} times in 50 ms`);
 });
+
+test('startExport sends stream only when set', async () => {
+  const ok = () => json({ success: true, message: 'Export queued.', export_id: 'cam_s', status: 'queued' }, 202);
+  const { fetch, calls } = fake({
+    'POST /api/export/cam/start/100/end/200': ok,
+    'POST /api/export/custom/cam/start/100/end/200': ok,
+  });
+  const c = new FrigateClient('http://f', { fetch });
+  await c.startExport('cam', 100, 200, { stream: 'sub' });
+  assert.deepEqual(calls[0].body, { source: 'recordings', stream: 'sub' });
+  // Left out when not set, so older servers get the same body as before.
+  await c.startExport('cam', 100, 200, { name: 'x' });
+  assert.deepEqual(calls[1].body, { source: 'recordings', name: 'x' });
+  // The custom endpoint used for timelapses takes no stream.
+  await c.startExport('cam', 100, 200, { timelapse: true, stream: 'main' });
+  assert.equal(calls[2].path, '/api/export/custom/cam/start/100/end/200');
+  assert.equal('stream' in calls[2].body, false);
+});

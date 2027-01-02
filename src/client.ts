@@ -183,7 +183,10 @@ export interface EventsQuery {
   hasClip?: boolean;
   hasSnapshot?: boolean;
   inProgress?: boolean;
-  /** retained events only */
+  /**
+   * retained events only
+   * @deprecated Removed in Frigate 0.19, along with `retainEvent`. Older servers still take it.
+   */
   favorites?: boolean;
   minScore?: number;
   maxScore?: number;
@@ -257,7 +260,21 @@ export interface ExportOptions {
    * 0.18; older servers would drop it, so `startExport` throws an UnsupportedError there instead.
    */
   caseId?: string;
+  /**
+   * The recorded stream to export. Left out of the request when not set. Needs Frigate 0.19; older
+   * servers ignore it and export the main recordings. Timelapse exports on 0.18 and later go to the
+   * custom export endpoint, which has no stream choice, so it is not sent there.
+   */
+  stream?: ExportStream;
 }
+
+/**
+ * The recorded stream an export is cut from. Frigate 0.19 can record a camera's sub stream too,
+ * usually kept longer, so a clip can still be exported after the main recordings expired. `auto`
+ * (Frigate's default) uses main where it still exists and sub where it doesn't; `main` and `sub`
+ * use that stream only.
+ */
+export type ExportStream = 'auto' | 'main' | 'sub';
 
 /** The `caseId` for `findExports` that matches exports in no case. */
 export const EXPORTS_UNASSIGNED = 'unassigned';
@@ -303,6 +320,11 @@ export interface BatchExportOptions {
    */
   newCaseName?: string;
   newCaseDescription?: string;
+  /**
+   * The recorded stream for every item in the batch. Left out of the request when not set. Needs
+   * Frigate 0.19; 0.18 ignores it and exports the main recordings.
+   */
+  stream?: ExportStream;
 }
 
 /**
@@ -1288,7 +1310,11 @@ export class FrigateClient {
     await this.#action('POST', `/events/${enc(id)}/description`, { description }, opts);
   }
 
-  /** Keeps a tracked object forever, or clears that mark. */
+  /**
+   * Keeps a tracked object forever, or clears that mark.
+   * @deprecated Removed in Frigate 0.19. Frigate 0.18 and older still have it. To keep a clip past
+   * retention, export it with `startExport`.
+   */
   async retainEvent(id: string, retain = true, opts: CallOptions = {}): Promise<void> {
     await this.#action(retain ? 'POST' : 'DELETE', `/events/${enc(id)}/retain`, undefined, opts);
   }
@@ -1651,6 +1677,7 @@ export class FrigateClient {
       }
       body.playback = 'timelapse_25x';
     }
+    if (o.stream) body.stream = o.stream;
     return this.#startExport(`/export${tail}`, body, opts);
   }
 
@@ -1692,6 +1719,7 @@ export class FrigateClient {
       body.new_case_name = o.newCaseName;
       if (o.newCaseDescription) body.new_case_description = o.newCaseDescription;
     }
+    if (o.stream) body.stream = o.stream;
     try {
       return await this.#json<BatchExportResult>('POST', '/exports/batch', undefined, body, opts);
     } catch (err) {
